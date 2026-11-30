@@ -22,6 +22,8 @@ async function harness(workspace=fixture(),options={}){
   h.click('[data-view="services"]');h.click('#createMockEmpty');assert.equal(h.$('[name="mockDeployType"][value="collection"]').checked,true,'Empty mock list defaults to Collection');
   h.fill('#deployMockName','User mock');h.select('#deployMockSelect','c');h.click('#confirmMockDeploy');await tick();
   assert.equal(h.all('[data-mock-route]').length,3,'Every collection request is available, including the same path with different methods');
+  h.fill('#mockRouteFilter','Create'); assert.equal(h.all('[data-mock-route]').length,1,'Mock routes can be filtered by name'); assert.equal(h.$('[data-mock-route="1"]').getAttribute('aria-current'),'false');
+  h.fill('#mockRouteFilter',''); assert.equal(h.all('[data-mock-route]').length,3,'Clearing route filter restores all routes'); assert.ok(h.$('.mock-route-items'),'Route list has its own scroll container');
   let mock=h.snapshot().mockServers[0];mockId=mock.id;assert.equal(mock.collectionId,'c');assert.deepEqual(mock.routes.map(r=>[r.sourceRequestId,r.method,r.path,r.status]),[['r-get','GET','/users',202],['r-post','POST','/users',201],['r-delete','DELETE','/users/1',200]]);
   assert.equal(h.$('#mockBody').value,'[{"id":1}]');assert.equal(JSON.parse(h.$('#mockHeaders').value)['X-Example'],'users');
   h.fill('#mockBody','[{"id":2}]');h.fill('#mockHeaders','{"Content-Type":"application/json","X-Route":"get"}');h.fill('#mockDelay','25');h.click('[data-mock-route="1"]');

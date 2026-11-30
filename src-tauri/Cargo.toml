@@ -1,6 +1,6 @@
 [package]
 name = "localpostman"
-version = "0.2.1"
+version = "0.2.3"
 description = "Local-first API client"
 edition = "2021"
 

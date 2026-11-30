@@ -140,6 +140,8 @@ const zh = {
   'Start': '启动', 'Stop': '停止', 'Working…': '正在处理…', 'Logs': '日志', 'Mock collection': 'Mock 集合', 'No collection': '未选择集合',
   'Add collection requests': '添加集合请求', 'Running at': '运行地址', 'Stop the server to edit routes.': '停止服务器后可编辑路由。', 'Stop the server to edit routes': '停止服务器后可编辑路由',
   'Routes': '路由', 'Mock routes': 'Mock 路由', 'Add route': '添加路由', 'Delete route': '删除路由', 'Route response': '路由响应',
+  'Filter routes': '搜索路由', 'Clear route search': '清除路由搜索', 'Route list': '路由列表', 'No matching routes.': '没有匹配的路由。',
+  'Variables': '变量',
   'No routes yet. Add a route or select a collection.': '暂无路由，请添加路由或选择集合。',
   'Select a Collection to import its requests, or add your first route.': '选择集合以导入其请求，或添加第一个路由。',
   'Method': '方法', 'Path': '路径', 'Delay (ms)': '延迟（毫秒）', 'Response headers': '响应头', 'Response body': '响应体', 'Close mock server': '关闭 Mock 服务器',
