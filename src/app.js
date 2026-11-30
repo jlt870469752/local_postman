@@ -219,8 +219,15 @@ function bindVariableSuggest(input){
  if(input.dataset.variableSuggestBound)return;input.dataset.variableSuggestBound='true';input.autocomplete='off';
  input.addEventListener('input',()=>renderVariableSuggest(input));input.addEventListener('focus',()=>renderVariableSuggest(input));input.addEventListener('click',()=>renderVariableSuggest(input));
  input.addEventListener('keydown',event=>{
-  if(event.isComposing)return;
-  const state=activeVariableSuggest;if(state?.input!==input){if(event.key==='ArrowDown')renderVariableSuggest(input);return}
+  if(event.isComposing||event.keyCode===229)return;
+  const state=activeVariableSuggest;if(state?.input!==input){
+   if(event.key==='ArrowDown')renderVariableSuggest(input);
+   else if(input.id==='url'&&event.key==='Enter'&&!event.metaKey&&!event.ctrlKey&&!event.altKey&&!event.shiftKey){
+    event.preventDefault();event.stopPropagation();
+    if(!event.repeat&&input.value.trim())$('#send')?.click();
+   }
+   return;
+  }
   if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();event.stopPropagation();moveVariableSuggest(event.key==='ArrowDown'?1:-1)}
   else if(event.key==='Enter'){event.preventDefault();event.stopPropagation();selectVariableSuggestion(state.items[state.index])}
   else if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeVariableSuggest()}
