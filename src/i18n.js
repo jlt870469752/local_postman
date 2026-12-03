@@ -184,7 +184,11 @@ const textSources = new WeakMap();
 const attributeSources = new WeakMap();
 const observedRoots = new Set();
 const attributes = ['title', 'aria-label', 'placeholder', 'alt'];
-const ignored = '[data-no-translate],[translate="no"],script,style,pre,code,kbd,datalist,svg,[contenteditable="true"],.input-highlight,.code-highlight,.code-gutter,.response-code,.response-headers,.snippet-source,.mock-logs,.git-diff';
+// Protocol data must remain byte-for-byte intact when the UI language changes.
+// Header autocomplete entries are HTTP header names, not interface labels (for
+// example `Authorization` must not become `授权`). They are mounted directly
+// under <body>, so protect the menu as a whole from the mutation observer too.
+const ignored = '[data-no-translate],[translate="no"],script,style,pre,code,kbd,datalist,svg,[contenteditable="true"],.input-highlight,.code-highlight,.code-gutter,.response-code,.response-headers,.snippet-source,.mock-logs,.git-diff,.header-suggestions';
 
 export function getLanguage() { return language; }
 export function setLanguage(next) {

@@ -11,7 +11,7 @@ const row = (key, value, extra = {}) => ({ key, value, enabled: true, descriptio
 const request = (id, extra = {}) => ({ id, name: id, method: 'GET', url: 'https://example.test/' + id, headers: [], params: [], body: '', bodyType: 'none', ...extra });
 const workspace = (items = [request('A'), request('B')]) => ({ collections: [{ id: 'c', name: 'APIs', folders: [], items }], environments: [], history: [], mockServers: [] });
 async function harness(data = workspace()) {
-  const errors = [], pending = [], requests = [], vc = new VirtualConsole();
+  const errors = [], pending = [], requests = [], cancellations = [], vc = new VirtualConsole();
   vc.on('jsdomError', error => errors.push(error.message));
   const dom = new JSDOM('<div id="app"></div>', { url: 'http://localhost/', runScripts: 'outside-only', virtualConsole: vc });
   const w = dom.window; w.TextEncoder = TextEncoder;
@@ -24,6 +24,7 @@ async function harness(data = workspace()) {
       requests.push(clone(args.request));
       return new Promise((resolve, reject) => pending.push({ resolve, reject }));
     }
+    if (command === 'cancel_send_request') { cancellations.push(clone(args)); return; }
     throw Error('Unexpected invoke: ' + command);
   };
   const modules = ['src/assets/postman-icons.js', 'src/import-request.js', 'src/import-collection.js', 'src/code-snippets.js']
@@ -39,13 +40,13 @@ async function harness(data = workspace()) {
   const file = (name, read) => { Object.defineProperty($('#binaryFile'), 'files', { configurable: true, value: [{ name, arrayBuffer: read }] }); $('#binaryFile').dispatchEvent(new w.Event('change', { bubbles: true })); };
   const snapshot = () => clone(w.testApp.snapshot());
   const dispose = async () => { for (const item of pending) item.resolve({ ok: true, status: 200, time_ms: 1, body: '{}', headers: {} }); await flush(); assert.deepEqual(errors, [], 'UI handlers must not throw'); w.close(); };
-  return { w, $, click, fill, select, complete, file, requests, pending, snapshot, dispose };
+  return { w, $, click, fill, select, complete, file, requests, cancellations, pending, snapshot, dispose };
 }
 
 test('Responses stay with their request and background completion preserves the active editor', async () => {
   const h = await harness();
   try {
-    h.click('#send'); assert.equal(h.$('#send').disabled, true); h.click('#send');
+    h.click('#send'); assert.equal(h.$('#send').disabled, false); assert.equal(h.$('#send').textContent, 'Cancel');
     await h.w.testApp.send(); assert.equal(h.requests.length, 1, 'A second send is ignored while pending');
     h.click('[data-open-request="B"]'); h.fill('#url', 'https://example.test/B-edited');
     const editor = h.$('#url'); h.complete(0, '{"from":"A"}'); await flush();
@@ -53,6 +54,36 @@ test('Responses stay with their request and background completion preserves the 
     assert.equal(h.$('#url').value, 'https://example.test/B-edited'); assert.equal(h.$('.response-code'), null);
     h.click('[data-open-request="A"]'); assert.match(h.$('.response-code').textContent, /"from": "A"/);
     assert.equal(h.$('#send').disabled, false);
+  } finally { await h.dispose(); }
+});
+
+test('A pending request exposes Cancel and cancellation does not create a response or history entry', async () => {
+  const h = await harness();
+  try {
+    h.click('#send');
+    assert.equal(h.$('#send').textContent, 'Cancel');
+    h.click('#send');
+    assert.deepEqual(h.cancellations, [{ requestId: 'A' }]);
+    assert.equal(h.$('#send').textContent, 'Cancelling…');
+    h.complete(0, '{"shouldNot":"appear"}'); await flush();
+    assert.equal(h.$('.response-code'), null);
+    assert.equal(h.snapshot().history.length, 0);
+    assert.equal(h.$('#send').textContent, 'Send');
+  } finally { await h.dispose(); }
+});
+
+test('Cancel stops the active request without recording a response or history entry', async () => {
+  const h = await harness();
+  try {
+    h.click('#send');
+    assert.equal(h.$('#send').textContent, 'Cancel');
+    h.click('#send');
+    await flush();
+    assert.equal(h.$('#send').textContent, 'Send');
+    h.complete(0, '{"late":true}');
+    await flush();
+    assert.equal(h.$('.response-code'), null);
+    assert.equal(h.w.testApp.snapshot().history.length, 0);
   } finally { await h.dispose(); }
 });
 

@@ -25,7 +25,11 @@
 :root[data-theme=dark] :is(.env-modal,.save-modal,.entity-modal,.unsaved-modal,.import-modal,.workspace-switcher,.git-review,.layout-menu,.tree-context-menu,.code-snippet-panel,.mock-routes-page,.deploy-page,.service-page){background:#292929;color:#ddd;border-color:#484848}
 :root[data-theme=dark] :is(.env-list,.snippet-source,.mock-route-list,.mock-route-empty,.workspace-empty){background:#242424;color:#aaa}
 :root[data-theme=dark] :is(.env-modal input,.env-modal textarea,.env-modal button,.save-modal input,.save-modal button,.mock-routes-page input,.mock-routes-page textarea,.mock-routes-page select,.git-configured input,.git-review pre,.workspace-switcher input,.workspace-dialog input){background:#303030;color:#ddd;border-color:#555}
-.request-tab.selected{box-shadow:inset 0 2px var(--settings-accent,#ff6c37)}.builder-tabs button.active{border-bottom-color:var(--settings-accent,#ff6c37)}
+.builder-tabs button.active{border-bottom-color:var(--settings-accent,#ff6c37)}
+:root[data-theme=dark] .tabs-scroll .request-tab{background:transparent;color:#aaa}
+:root[data-theme=dark] .tabs-scroll .request-tab:hover{background:#353535;color:#eee}
+:root[data-theme=dark] .tabs-scroll .request-tab.selected{background:#454545;color:#eee}
+:root[data-theme=dark] .request-tab .tab-close:hover,:root[data-theme=dark] .tabbar>.new-tab:hover{background:#505050;color:#eee}
 .settings-theme-option.selected{border-color:var(--settings-accent,#ff6c37)}
 
 .settings-import-backdrop{z-index:110}

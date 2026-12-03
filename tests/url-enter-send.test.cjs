@@ -52,7 +52,7 @@ test('Pending requests and held Enter do not send duplicates', async () => {
   const h = await harness();
   try {
     const input = h.$('#url'); input.focus(); h.key(input); h.key(input); h.key(input, { repeat: true });
-    assert.equal(h.requests.length, 1); assert.equal(h.$('#send').disabled, true);
+    assert.equal(h.requests.length, 1); assert.equal(h.$('#send').disabled, false); assert.equal(h.$('#send').textContent, 'Cancel');
     await h.complete(0); h.key(h.$('#url'), { repeat: true }); assert.equal(h.requests.length, 1);
     h.key(h.$('#url')); assert.equal(h.requests.length, 2);
   } finally { await h.dispose(); }

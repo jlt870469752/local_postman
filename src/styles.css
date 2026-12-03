@@ -56,11 +56,19 @@
 .services-sidebar .mock-create-button:hover{background:#ededed}
 
 /* Request tabs remain a fixed-height row; only the request strip scrolls. */
-.tabbar{height:39px;min-height:39px;max-height:39px;overflow:visible;align-items:center;min-width:0}
-.tabs-scroll{display:flex;align-items:center;flex:1 1 auto;min-width:0;height:39px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;position:relative}
+.tabbar{height:34px;min-height:34px;max-height:34px;overflow:visible;align-items:center;min-width:0;background:#f7f7f8}
+.tabs-scroll{display:flex;align-items:center;flex:0 1 auto;min-width:0;height:34px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;position:relative;padding:0 3px}
 .tabs-scroll::-webkit-scrollbar{display:none}
-.tabs-scroll .request-tab{flex:0 0 190px;min-width:120px;max-width:190px;height:39px;white-space:nowrap;overflow:hidden}
-.request-tab .method-tag{flex:none}.request-tab .tab-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;flex:1}.request-tab .tab-close{flex:none;display:grid;place-items:center;width:20px;height:22px;margin-left:2px;border-radius:3px}.request-tab .tab-close:hover{background:#e7e7e7}.tabbar>.new-tab{flex:0 0 36px;height:39px}.tabbar-right{flex:0 0 auto;height:39px;margin-left:0;background:#fbfbfb;border-left:1px solid var(--line)}
+.tabs-scroll .request-tab{position:relative;flex:0 0 auto;min-width:100px;max-width:210px;height:26px;margin:0 4px;padding:0 26px 0 8px;gap:5px;border:0;border-radius:5px;white-space:nowrap;background:transparent;color:#777;font-size:11px}
+.tabs-scroll .request-tab:not(.selected)::after{content:'';position:absolute;right:-4px;top:7px;width:1px;height:12px;background:var(--line)}
+.tabs-scroll .request-tab:hover{background:#ededee;color:var(--ink)}
+.tabs-scroll .request-tab.selected{background:#e3e3e5;color:var(--ink);box-shadow:none}
+.tabs-scroll .request-tab:focus-visible{outline:2px solid #7da8e9;outline-offset:-1px}
+.request-tab .method-tag{flex:none;font-size:9px;font-weight:600}.request-tab .tab-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;flex:1}.request-tab>.ui-icon{width:13px;height:13px}
+.request-tab .tab-close{position:absolute;right:4px;top:4px;display:grid;place-items:center;width:18px;height:18px;margin:0;border-radius:3px;opacity:0;color:#777}.request-tab .tab-close .ui-icon{width:12px;height:12px}.request-tab .tab-close:hover{background:#d7d7da;color:var(--ink)}
+.request-tab:hover .tab-close,.request-tab:focus-within .tab-close,.request-tab.selected:not(.is-dirty) .tab-close{opacity:1}
+.tabbar>.new-tab{display:grid;place-items:center;flex:0 0 28px;width:28px;height:26px;margin:0 4px;border-radius:4px;color:#777}.tabbar>.new-tab:hover{background:#e8e8ea;color:var(--ink)}.tabbar>.new-tab .ui-icon{width:14px;height:14px}
+.tabbar-right{flex:0 0 auto;height:34px;margin-left:auto;background:transparent;border-left:0}
 
 /* Code snippet drawer follows the request and leaves its tab controls available. */
 .request-line{position:relative}.code-snippet-toggle{flex:none;width:30px;height:30px;align-self:center;color:#73737a;font:14px ui-monospace,SFMono-Regular,monospace;border-radius:4px}.code-snippet-toggle:hover,.code-snippet-toggle[aria-pressed=true]{background:#eeeeef;color:#26262a}.request-actions-menu{position:absolute;right:28px;top:42px;z-index:21;width:190px;border:1px solid #ddd;border-radius:5px;background:#fff;padding:5px;box-shadow:0 6px 22px #0002}.request-actions-menu button{width:100%;text-align:left;padding:8px;border-radius:3px}.request-actions-menu button:hover{background:#f1f1f2}.code-snippet-panel{position:absolute;top:75px;right:0;bottom:27px;width:min(440px,42vw);background:#fff;border-left:1px solid #dedee2;display:flex;flex-direction:column;z-index:4;box-shadow:-3px 0 12px #00000005}.code-snippet-panel>header{height:48px;display:flex;align-items:center;gap:10px;padding:0 16px;border-bottom:1px solid #e7e7e9}.code-snippet-panel h2{margin:0;font-size:14px;font-weight:600;flex:1}.code-snippet-panel header button{height:26px;width:26px;border-radius:4px}.snippet-controls{display:flex;align-items:center;gap:8px;padding:12px 16px}.snippet-controls select{flex:1;min-width:0;height:32px;border:1px solid #d9d9dd;border-radius:4px;background:#fff;padding:0 8px;font-size:12px}.snippet-controls button{height:30px;padding:0 10px;border:1px solid #ddd;border-radius:4px;color:#666}.snippet-source{flex:1;overflow:auto;padding:12px 16px;margin:0;border-top:1px solid #eee;white-space:pre;font:12px/20px ui-monospace,SFMono-Regular,Menlo,monospace;color:#444;background:#fcfcfd}.has-code-snippet .canvas{margin-right:min(440px,42vw)}
@@ -168,8 +176,9 @@
 .unsaved-modal>footer .save-primary{background:#ff6c37;border-color:#ff6c37;color:white;font-weight:600}
 .unsaved-modal>footer .save-primary:hover{background:#ef5b25}
 .unsaved-modal button:focus-visible,.discard-preference input:focus-visible{outline:2px solid #3478dc;outline-offset:2px}
-.request-tab .tab-dirty{display:none;flex:none;width:6px;height:6px;border-radius:50%;background:#f07845;margin-left:2px}
+.request-tab .tab-dirty{display:none;position:absolute;right:10px;top:10px;width:6px;height:6px;border-radius:50%;background:#f07845;margin:0}
 .request-tab.is-dirty .tab-dirty{display:block}
+.request-tab.is-dirty:hover .tab-dirty,.request-tab.is-dirty:focus-within .tab-dirty{display:none}
 .save-error{color:#c43b32;line-height:1.5;margin-top:8px}
 .save-error:empty{display:none}
 
@@ -247,8 +256,8 @@
 .workspace-switcher>header{display:flex;align-items:center;gap:8px;padding:10px;border-bottom:1px solid #eee}.workspace-switcher>header input{flex:1;min-width:0;border:1px solid #ddd;border-radius:4px;height:30px;padding:0 8px}.workspace-switcher>header button{width:28px;height:28px;display:grid;place-items:center}.workspace-options{overflow:auto;padding:5px}.workspace-option{display:flex;align-items:center;border-radius:4px}.workspace-option:hover,.workspace-option.active{background:#f4f4f4}.workspace-option>button:first-child{display:flex;align-items:center;gap:10px;flex:1;min-width:0;padding:10px;text-align:left}.workspace-option>button:first-child>span:nth-child(2){flex:1;overflow:hidden;text-overflow:ellipsis}.workspace-option small{display:block;margin-top:4px;color:#999;font-size:10px}.workspace-option i{font-style:normal;color:#e76b3c}.workspace-option>button:not(:first-child){width:28px;height:28px;padding:6px;color:#888}.workspace-options>p{padding:12px;color:#888}.workspace-switcher>footer{border-top:1px solid #eee;padding:8px}.workspace-switcher>footer button{padding:6px 10px;color:#3478dc}.workspace-dialog-body{padding:18px;line-height:1.65}.workspace-dialog-body label{display:flex;flex-direction:column;gap:8px}.workspace-dialog-body input{height:34px;border:1px solid #ddd;border-radius:4px;padding:0 10px}.workspace-dialog button:disabled{opacity:.45}
 
 /* Environment controls use one chevron instead of platform select steppers. */
-.tabbar-right{gap:4px;padding:0 8px 0 6px}
-.env-picker{position:relative;display:flex;align-items:center;width:164px;max-width:190px;height:28px;border-radius:4px;color:#777}
+.tabbar-right{gap:4px;padding:0 4px}
+.env-picker{position:relative;display:flex;align-items:center;flex:0 0 112px;width:112px;min-width:0;max-width:112px;height:28px;border-radius:4px;color:#777}
 .env-picker:hover{background:#efefef}
 .env-picker #envSelect{appearance:none;-webkit-appearance:none;width:100%;max-width:none;height:28px;padding:0 28px 0 10px;border:0;border-radius:4px;background:transparent;font-size:12px;color:#555;cursor:pointer;outline:none;text-overflow:ellipsis}
 .env-chevron{position:absolute;right:7px;top:6px;width:16px;height:16px;pointer-events:none}

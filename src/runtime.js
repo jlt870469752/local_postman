@@ -85,6 +85,7 @@ export function createBrowserInvoke({ storage, download } = {}) {
       try { const text = storage.getItem(backupKey), workspace = validate(JSON.parse(text || 'null')); storage.setItem(key, text); return workspace; } catch (error) { throw storageError(error); }
     }
     if (command === 'mock_status' || command === 'service_status') return [];
+    if (command === 'cancel_send_request') return;
     if (command === 'export_workspace' || command === 'export_response') {
       const workspace = command === 'export_workspace';
       if (!download) throw new Error('当前浏览器无法下载文件');

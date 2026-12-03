@@ -128,6 +128,25 @@ test('Translated auth and raw-format labels retain request enum values and prese
   } finally { await h.close(); }
 });
 
+test('Header name suggestions stay protocol names in Chinese and preserve the selected key', async () => {
+  const h = await harness({ preferences: { general: { language: 'zh-CN' } } });
+  try {
+    h.click('[data-builder="Headers"]');
+    h.fill('[data-header-key="0"]', 'Auth');
+    const input = h.$('[data-header-key="0"]');
+    input.dispatchEvent(new h.w.FocusEvent('focus'));
+    await settle();
+    const options = [...h.w.document.querySelectorAll('.header-suggestions [data-header-suggestion]')];
+    assert.ok(options.some(option => option.textContent === 'Authorization'), 'Authorization must remain an HTTP header name');
+    assert.equal(options.find(option => option.dataset.headerSuggestion === 'Authorization')?.textContent, 'Authorization');
+    input.dispatchEvent(new h.w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    assert.equal(input.value, 'Authorization');
+    h.click('#send'); await settle();
+    const sent = h.calls.findLast(call => call.command === 'send_request').args.request;
+    assert.ok(sent.headers.some(([key]) => key === 'Authorization'), 'The request must send the protocol key unchanged');
+  } finally { await h.close(); }
+});
+
 test('Language changes do not replace the active body editor, selection or event handlers', async () => {
   const h = await harness();
   try {

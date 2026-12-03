@@ -4,13 +4,14 @@ mod git_workspace;
 mod local_listener;
 mod mock_server;
 mod preferences;
+mod response_export;
 mod service_runtime;
 mod workspace_catalog;
 mod workspace_store;
 use preferences::RequestSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs, path::PathBuf, process::Command, time::Instant};
+use std::{collections::HashMap, fs, path::PathBuf, process::Command, sync::Mutex, time::Instant};
 use tauri::{Emitter, Manager};
 #[derive(Clone, Deserialize)]
 struct ApiRequest {
@@ -35,6 +36,26 @@ struct ApiResponse {
     body: String,
     headers: std::collections::HashMap<String, String>,
     size: usize,
+}
+#[derive(Default)]
+struct SendRegistry(Mutex<HashMap<String, SendState>>);
+enum SendState {
+    Running(tokio::task::AbortHandle),
+    Canceled(Instant),
+}
+impl SendRegistry {
+    fn cancel(&self, id: &str) -> Result<(), String> {
+        let mut entries = self.0.lock().map_err(|_| "请求取消器不可用")?;
+        entries.retain(|_, entry| !matches!(entry, SendState::Canceled(at) if at.elapsed().as_secs() > 60));
+        match entries.remove(id) {
+            Some(SendState::Running(handle)) => handle.abort(),
+            Some(SendState::Canceled(_)) | None => {}
+        }
+        // Keep a short-lived tombstone so a cancel that races request startup
+        // prevents the request from being registered after the user clicked it.
+        entries.insert(id.to_string(), SendState::Canceled(Instant::now()));
+        Ok(())
+    }
 }
 fn app_dir() -> Result<PathBuf, String> {
     let p = dirs::data_local_dir()
@@ -157,9 +178,35 @@ async fn export_workspace(workspace: Value) -> Result<Option<String>, String> {
     .await
 }
 #[tauri::command]
-async fn send_request(request: ApiRequest) -> Result<ApiResponse, String> {
+async fn send_request(
+    request: ApiRequest,
+    request_id: Option<String>,
+    registry: tauri::State<'_, SendRegistry>,
+) -> Result<ApiResponse, String> {
     let settings = preferences::load(&app_dir()?)?;
-    send_request_with_settings(request, &settings).await
+    let Some(id) = request_id else { return send_request_with_settings(request, &settings).await; };
+    send_registered_request(request, settings, id, registry.inner()).await
+}
+async fn send_registered_request(request: ApiRequest, settings: Value, id: String, registry: &SendRegistry) -> Result<ApiResponse, String> {
+    let task = {
+        let mut entries = registry.0.lock().map_err(|_| "请求取消器不可用")?;
+        if matches!(entries.get(&id), Some(SendState::Canceled(_))) {
+            entries.remove(&id);
+            return Err("REQUEST_CANCELED".into());
+        }
+        if entries.contains_key(&id) { return Err("Request is already running".into()); }
+        let task = tauri::async_runtime::spawn(async move { send_request_with_settings(request, &settings).await });
+        entries.insert(id.clone(), SendState::Running(task.inner().abort_handle()));
+        task
+    };
+    let result = task.await;
+    let entry = registry.0.lock().map_err(|_| "请求取消器不可用")?.remove(&id);
+    if matches!(entry, Some(SendState::Canceled(_))) { return Err("REQUEST_CANCELED".into()); }
+    result.map_err(|e| format!("Request task failed: {e}"))?
+}
+#[tauri::command]
+fn cancel_send_request(request_id: String, registry: tauri::State<'_, SendRegistry>) -> Result<(), String> {
+    registry.cancel(&request_id)
 }
 async fn send_request_with_settings(
     mut request: ApiRequest,
@@ -336,18 +383,6 @@ fn uuid_token() -> String {
             .unwrap_or_default()
             .as_nanos()
     )
-}
-#[tauri::command]
-fn export_response(body: String) -> Result<String, String> {
-    let path = app_dir()?.join(format!(
-        "response-{}.txt",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_millis()
-    ));
-    fs::write(&path, body).map_err(|e| e.to_string())?;
-    Ok(path.display().to_string())
 }
 fn repo() -> Result<PathBuf, String> {
     let _guard = storage_lock()?;
@@ -591,6 +626,7 @@ pub fn run() {
         })
         .manage(mock_server::MockRegistry::default())
         .manage(service_runtime::ServiceRegistry::default())
+        .manage(SendRegistry::default())
         .menu(|app| {
             let menu = tauri::menu::Menu::default(app)?;
             let item = tauri::menu::MenuItem::with_id(
@@ -640,8 +676,9 @@ pub fn run() {
             workspace_recovery_info,
             restore_workspace_backup,
             export_workspace,
-            export_response,
+            response_export::export_response,
             send_request,
+            cancel_send_request,
             git_status,
             git_choose_folder,
             git_probe,
