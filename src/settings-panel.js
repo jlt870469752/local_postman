@@ -6,6 +6,7 @@ const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '
 export const defaultSettings = {
   general: { language: 'en', httpVersion: 'auto', timeout: 0, maxResponseSize: 50, verifySsl: true, sslKeyLog: false, sslKeyLogPath: '', disableCookies: false, responseFormat: 'auto', workingDirectory: '', readOutsideWorkingDirectory: false, sendNoCacheHeader: false, sendPostmanTokenHeader: false, followRedirects: true, redirectWithOriginalMethod: false, followAuthorizationHeader: false, maxRedirects: 10, requestValidation: true, trimKeysAndValues: false, variableAutocomplete: true, alwaysAskClosingUnsavedTabs: true, showIconsWithTabNames: true, twoPane: false, swapSidebars: false, editorFontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', editorFontSize: 12, editorTabSize: 2, editorIndentation: 'spaces', editorAutoCloseBrackets: true, editorAutoCloseQuotes: true, editorLineWrap: true, editorFormatOnPaste: false },
   theme: { mode: 'light', accent: 'orange' }, shortcuts: { enabled: true },
+  data: { undoHistoryLimit: 100 },
   certificates: { caEnabled: false, caPath: '', clients: [] },
   proxy: { useSystem: true, enabled: false, type: 'http', host: '', port: 8080, username: '', password: '', bypass: '' },
   update: { automaticCheck: false },
@@ -20,6 +21,7 @@ const fontChoices = [
 export function normalizeSettings(value = {}) {
   const normalized = Object.fromEntries(Object.entries(defaultSettings).map(([key, defaults]) => [key, { ...copy(defaults), ...(value[key] || {}) }]));
   normalized.general.language = normalized.general.language === 'zh-CN' ? 'zh-CN' : 'en';
+  normalized.data.undoHistoryLimit = Math.max(10, Math.min(1000, Math.round(Number(normalized.data.undoHistoryLimit) || 100)));
   const legacyFont = { 'Menlo': 'Menlo, Monaco, monospace', 'Menlo, monospace': 'Menlo, Monaco, monospace', 'Monaco': 'Monaco, Menlo, monospace', 'Monaco, monospace': 'Monaco, Menlo, monospace', 'Courier New': 'Courier New, monospace' }[normalized.general.editorFontFamily];
   if (legacyFont) normalized.general.editorFontFamily = legacyFont;
   if (!fontChoices.some(([value]) => value === normalized.general.editorFontFamily)) normalized.general.editorFontFamily = defaultSettings.general.editorFontFamily;
@@ -37,9 +39,9 @@ const paths = {
 };
 const icon = name => `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true">${paths[name] || ''}</svg>`;
 const sections = [['general', 'General'], ['themes', 'Themes'], ['shortcuts', 'Shortcuts'], ['data', 'Data'], ['certificates', 'Certificates'], ['proxy', 'Proxy'], ['update', 'Update'], ['about', 'About']];
-const shortcuts = [['Send request', '⌘ Enter'], ['Save request', '⌘ S'], ['Create new request', '⌘ T'], ['Close current tab', '⌘ W'], ['Switch to next tab', '⇧ ⌘ ]'], ['Switch to previous tab', '⇧ ⌘ ['], ['Switch to tab at position', '⌘ 1 through ⌘ 8'], ['Switch to last tab', '⌘ 9'], ['Import', '⌘ O'], ['Open settings', '⌘ ,'], ['Toggle left sidebar', '⌘ \\'], ['Two-pane response view', '⌥ ⌘ V'], ['Swap sidebar side', '⌥ ⌘ S'], ['Reset layout', '⌥ ⌘ R'], ['Beautify JSON body', '⇧ ⌘ B']];
+const shortcuts = [['Undo', '⌘ Z'], ['Redo', '⇧ ⌘ Z'], ['Send request', '⌘ Enter'], ['Save request', '⌘ S'], ['Create new request', '⌘ T'], ['Close current tab', '⌘ W'], ['Switch to next tab', '⇧ ⌘ ]'], ['Switch to previous tab', '⇧ ⌘ ['], ['Switch to tab at position', '⌘ 1 through ⌘ 8'], ['Switch to last tab', '⌘ 9'], ['Import', '⌘ O'], ['Open settings', '⌘ ,'], ['Toggle left sidebar', '⌘ \\'], ['Two-pane response view', '⌥ ⌘ V'], ['Swap sidebar side', '⌥ ⌘ S'], ['Reset layout', '⌥ ⌘ R'], ['Beautify JSON body', '⇧ ⌘ B']];
 
-export function createSettingsPanel({ invoke, onChange = () => {}, onExport, onImport, onClearHistory, onReset, onShortcuts = () => {} } = {}) {
+export function createSettingsPanel({ invoke, onChange = () => {}, onExport, onImport, onClearHistory, onReset, onShortcuts = () => {}, getUndoSnapshotBytes = () => 0 } = {}) {
   if (typeof invoke !== 'function') throw Error('Settings require an invoke function');
   let saved = normalizeSettings(), draft = copy(saved), section = 'general', overlay = null, timer = null, version = 0, dirty = false, loaded = false, loadError = '', error = '', notice = '', saving = false, info = null, pendingConfirmation = null, priorFocus = null, priorInert = false, actionBusy = false;
   let chain = Promise.resolve(), childDialogOpen = false;
@@ -62,6 +64,15 @@ export function createSettingsPanel({ invoke, onChange = () => {}, onExport, onI
   }
   media?.addEventListener?.('change', () => { if (draft.theme.mode === 'system') applyAppearance(); });
   function message() { const label = $('#settingsSaveState'); if (label) { label.textContent = error || notice || (saving ? 'Saving…' : dirty ? 'Unsaved changes' : 'All changes saved'); label.className = error ? 'settings-error' : 'settings-save-state'; } const button = $('#settingsRetrySave'); if (button) { button.hidden = !dirty; button.disabled = saving; } if (overlay && typeof translateUi === 'function') translateUi(overlay); }
+  function updateUndoEstimate() {
+    const control = $('[data-preference="data.undoHistoryLimit"]');
+    const description = control?.closest('.settings-row')?.querySelector('.settings-row-description p');
+    if (!description) return;
+    const bytes = getUndoSnapshotBytes() * draft.data.undoHistoryLimit;
+    const estimate = bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    description.textContent = `Maximum number of workspace changes kept for undo and redo. Approximate memory at this limit: ${estimate}.`;
+    if (typeof translateUi === 'function') translateUi(description);
+  }
   function markChanged(path, value) {
     invalidFields.delete(path); set(path, value); version++; dirty = true; error = ''; notice = '';
     if (path === 'general.language' || path.startsWith('theme.') || path.startsWith('general.editor') || path.startsWith('shortcuts.')) applyAppearance();
@@ -144,7 +155,10 @@ export function createSettingsPanel({ invoke, onChange = () => {}, onExport, onI
   function shortcutsContent() { return row('Keyboard shortcuts', 'Enable application keyboard shortcuts. Editing keys inside text fields stay available.', toggle('shortcuts.enabled', 'Keyboard shortcuts')) + `<div class="settings-shortcut-list">${shortcuts.map(([label,key])=>`<div><span>${label}</span><kbd>${key}</kbd></div>`).join('')}</div>`; }
   function confirmation() { return pendingConfirmation ? `<div class="settings-confirmation" role="alert"><strong>${pendingConfirmation === 'history' ? 'Clear request history?' : 'Reset current workspace?'}</strong><p>${pendingConfirmation === 'history' ? 'Remove the request history in the current workspace. Collections and environments are kept.' : 'Remove Collections, environments, request tabs and service configurations from the current workspace. Export a backup before continuing.'}</p><div><button id="settingsCancelAction" ${actionBusy ? 'disabled' : ''}>Cancel</button><button id="settingsConfirmAction" class="settings-danger" ${actionBusy ? 'disabled' : ''}>${pendingConfirmation === 'history' ? 'Clear history' : 'Reset workspace'}</button></div></div>` : ''; }
   function data() {
-    return heading('Import and export') +
+    const estimatedBytes = getUndoSnapshotBytes() * draft.data.undoHistoryLimit;
+    const estimatedMemory = estimatedBytes < 1024 * 1024 ? `${Math.max(1, Math.round(estimatedBytes / 1024))} KB` : `${(estimatedBytes / (1024 * 1024)).toFixed(1)} MB`;
+    return heading('Editing') + row('Undo history limit', `Maximum number of workspace changes kept for undo and redo. Approximate memory at this limit: ${estimatedMemory}.`, input('data.undoHistoryLimit', { min: 10, max: 1000 })) +
+      heading('Import and export') +
       row('Export data', 'Save the current local workspace to a JSON file, including Collections and environments.', `<button id="settingsExport" ${onExport && !actionBusy ? '' : 'disabled'}>Export Data</button>`) +
       row('Import data', 'Import cURL, a Postman or Hoppscotch Collection, an environment, or a local workspace JSON file.', `<button id="settingsImport" ${onImport ? '' : 'disabled'}>Import Data</button>`) +
       heading('Local data') + row('Clear request history', 'Clear history in the current workspace.', `<button id="settingsClearHistory" ${onClearHistory ? '' : 'disabled'}>Clear history</button>`) +
@@ -197,6 +211,7 @@ export function createSettingsPanel({ invoke, onChange = () => {}, onExport, onI
         if(control.tagName==='SELECT'&&control.dataset.preference==='general.editorTabSize')value=Number(value);
         if(control.type==='number'&&(!control.value||!Number.isFinite(value)||!Number.isInteger(value)||value<Number(control.min||0)||(control.max&&value>Number(control.max)))){invalidFields.set(control.dataset.preference,control.value);version++;dirty=true;error='Enter a valid '+control.getAttribute('aria-label')+' value.';clearTimeout(timer);timer=null;message();return;}
         markChanged(control.dataset.preference,value);
+        if(control.dataset.preference==='data.undoHistoryLimit')updateUndoEstimate();
         if(control.dataset.preference==='general.sslKeyLog'||control.dataset.preference.startsWith('theme.'))render();
       });
     });

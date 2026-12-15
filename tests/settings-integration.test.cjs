@@ -139,6 +139,32 @@ test('Data actions persist only after confirmation and failed writes preserve th
   } finally { await h.close(); }
 });
 
+test('Undo history limit is saved in Data settings and its memory estimate updates while editing', async () => {
+  const h = await harness();
+  try {
+    await h.open('data');
+    const description = h.$('[data-preference="data.undoHistoryLimit"]').closest('.settings-row').querySelector('.settings-row-description p');
+    assert.match(description.textContent, /Approximate memory at this limit:/);
+    const initialEstimate = description.textContent;
+    h.fill('[data-preference="data.undoHistoryLimit"]', '250');
+    assert.notEqual(description.textContent, initialEstimate);
+    await h.saveSettings();
+    assert.equal(h.preferences().data.undoHistoryLimit, 250);
+  } finally { await h.close(); }
+});
+
+test('Keyboard shortcuts settings list includes Undo and Redo', async () => {
+  const h = await harness();
+  try {
+    await h.open('shortcuts');
+    const labels = h.$('.settings-shortcut-list').textContent;
+    assert.match(labels, /Undo/);
+    assert.match(labels, /Redo/);
+    assert.match(labels, /⌘ Z/);
+    assert.match(labels, /⇧ ⌘ Z/);
+  } finally { await h.close(); }
+});
+
 const importCollection = () => JSON.stringify({
   info: { name: 'Imported from settings', schema: 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json' },
   item: [{ name: 'Imported endpoint', request: { method: 'GET', url: 'http://example.test/imported' } }],

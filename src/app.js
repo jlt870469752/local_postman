@@ -9,7 +9,7 @@ import { postmanIcons } from './assets/postman-icons.js';
 import { invoke } from './runtime.js';
 const seed={collections:[{id:'c1',name:'Demo APIs',items:[{id:'r1',name:'Get a user',method:'GET',url:'https://jsonplaceholder.typicode.com/users/1',headers:{},params:{},body:''},{id:'r2',name:'Create a post',method:'POST',url:'https://jsonplaceholder.typicode.com/posts',headers:{'Content-Type':'application/json'},params:{},body:'{\n  "title": "LocalPostman",\n  "body": "hello",\n  "userId": 1\n}'}]}],history:[],environments:[{id:'e1',name:'Local',values:{baseUrl:'http://localhost:3000',token:''}}]};
 const headerKeySuggestions=['Accept','Accept-Charset','Accept-Encoding','Accept-Language','Access-Control-Request-Headers','Access-Control-Request-Method','Authorization','Cache-Control','Connection','Content-Length','Content-Type','Cookie','Date','Expect','Forwarded','Host','If-Match','If-Modified-Since','If-None-Match','If-Unmodified-Since','Origin','Pragma','Proxy-Authorization','Range','Referer','TE','Trailer','Transfer-Encoding','User-Agent','Upgrade','Via','Warning','WWW-Authenticate','X-API-Key','X-CSRF-Token','X-Correlation-ID','X-Forwarded-For','X-Request-ID','X-Requested-With','X-RateLimit-Limit','X-RateLimit-Remaining','X-RateLimit-Reset'];
-let state=normalizeWorkspace(JSON.parse(JSON.stringify(seed))), view='collections', activeTab='Params', response=null, responseView='Pretty', showEnv=false, envDraft=null;
+let state=normalizeWorkspace(JSON.parse(JSON.stringify(seed))), view='collections', activeTab='Params', response=null, responseView='Pretty', responseBodyFormat='Auto', responseJsonCollapsed=new Set(), showEnv=false, envDraft=null;
 let appSettings=typeof defaultSettings==='undefined'?{general:{},shortcuts:{enabled:true}}:JSON.parse(JSON.stringify(defaultSettings)),settingsPanel=null;
 let envSession=new Map(),envError='',envSaving=false,envDeletePrompt=false;
 let layoutMenuOpen=false, selectedMockId='', selectedRoute=0, mockRuntime={}, mockDraft=null;
@@ -20,9 +20,10 @@ const isMockTab=(id=selectedTab)=>id===mockCreateTabId||id.startsWith('mock:')||
 const layoutDefaults={sidebarVisible:true,sidebarSide:'left',sidebarWidth:240,twoPane:false,requestRatio:52};
 let layout={...layoutDefaults};try{layout={...layoutDefaults,...JSON.parse(localStorage.getItem('localpostman-layout')||'{}')}}catch{}
 let importCompletion=null, importPriorFocus=null, importSession=0, activeHeaderSuggest=null;
-let activeVariableSuggest=null;
+let activeVariableSuggest=null, responseDownloadPending=false;let undoLabelTimer=null;let keyRowDrag=null;
 let showImport=false, importText='', importError='', showSnippet=false, snippetLang='curl', showSave=false, saveCollectionFilter='';
 let servicesMenuOpen=false, treeMenu=null, entityDialog=null, treeSelection=null;
+let requestTreeDrag=null, requestTreeSuppressClickUntil=0;
 let gitPanelOutput='', gitCommitMessage='Update LocalPostman workspace', gitBusy=false, gitReview=null;
 let workspaceCatalog=[{id:'default',name:'My Workspace',active:true}],workspaceMenuOpen=false,workspaceFilter='',workspaceDialog=null,workspaceBusy=false;
 let workspaceError='', workspaceRecovery=null, persistTimer=null, persistencePending=false, lastPersist=Promise.resolve();
@@ -31,6 +32,12 @@ let collectionsExpanded=true;
 let saveNameDraft='';
 let closePromptTarget=null, saveCloseTarget=null, saveRequestId=null, saveError='', saveInProgress=false;
 const requestBaselines=new Map();
+const requestEditHistories=new Map();
+let pendingRequestEdit=null,applyingRequestEdit=false;
+const workspaceUndo={undo:[],redo:[],recording:false,restoring:false};
+const editorEventSnapshots=new WeakMap();
+let requestDrafts=[];
+const requestDraftDestinations=new Map();
 let alwaysDiscardUnsaved=false;
 try{alwaysDiscardUnsaved=localStorage.getItem('localpostman-always-discard-unsaved')==='true'}catch{}
 let sidebarFilter='', collapsedCollections=new Set(), expandedSections=new Set(), bulkEditors=new Set(), tabResponses={};
@@ -67,16 +74,82 @@ function isEmptyUnsavedRequest(request){
 function workspaceSnapshot(){
  const workspace=cloneRequest(state),baselines={};
  const requests=reqs(),ids=new Set(requests.map(r=>r.id));for(const r of requests){if(!requestBaselines.has(r.id))setRequestBaseline(r);if(isRequestDirty(r.id,r))baselines[r.id]=requestBaselines.get(r.id)}
- workspace.editorSession={requestBaselines:cloneRequest(baselines),openRequestTabs:openTabs.filter(id=>ids.has(id)),selectedRequestTab:selectedTab};
+ workspace.editorSession={requestBaselines:cloneRequest(baselines),draftRequests:cloneRequest(requestDrafts),draftDestinations:Object.fromEntries(requestDraftDestinations),openRequestTabs:openTabs.filter(id=>ids.has(id)),selectedRequestTab:selectedTab};
  normalizeWorkspaceAuth(workspace);
  return workspace;
 }
 function restoreRequestSession(){
- requestBaselines.clear();const session=state.editorSession||{},stored=session.requestBaselines||{};
+ requestEditHistories.clear();pendingRequestEdit=null;
+ requestBaselines.clear();requestDraftDestinations.clear();requestDrafts=[];const session=state.editorSession||{},stored=session.requestBaselines||{};
+ const savedIds=new Set(state.collections.flatMap(c=>c.items.filter(r=>stored[r.id]!==null).map(r=>r.id))),draftIds=new Set();
+ const restoreDraft=(request,destination)=>{if(!request||typeof request.id!=='string'||savedIds.has(request.id)||draftIds.has(request.id))return;const draft=cloneRequest(request);draft.folderId=null;requestDrafts.push(draft);draftIds.add(draft.id);if(destination?.collectionId)requestDraftDestinations.set(draft.id,cloneRequest(destination))};
+ for(const draft of session.draftRequests||[])restoreDraft(draft,session.draftDestinations?.[draft.id]);
+ // Old versions placed unsaved tabs directly in Collections. Recover those
+ // records as independent drafts instead of losing their editor contents.
+ for(const collection of state.collections){for(const request of collection.items)if(Object.hasOwn(stored,request.id)&&stored[request.id]===null)restoreDraft(request,{collectionId:collection.id,folderId:request.folderId||null});collection.items=collection.items.filter(request=>stored[request.id]!==null)}
  for(const r of reqs()){const baseline=Object.hasOwn(stored,r.id)?stored[r.id]:r;requestBaselines.set(r.id,baseline===null?null:cloneRequest(baseline&&baseline.id===r.id?baseline:r))}
+ for(const draft of requestDrafts)markRequestUnsaved(draft);
  const ids=new Set(reqs().map(r=>r.id));openTabs=Array.isArray(session.openRequestTabs)?[...new Set(session.openRequestTabs.filter(id=>ids.has(id)))]:reqs()[0]?[reqs()[0].id]:[];
  for(const r of reqs())if(isRequestDirty(r.id,r)&&!openTabs.includes(r.id))openTabs.push(r.id);
  selectedTab=openTabs.includes(session.selectedRequestTab)?session.selectedRequestTab:openTabs[0]||'';
+ delete state.editorSession; // The live session is owned by the draft and baseline stores above.
+}
+function editorSnapshot(){return {state:cloneRequest(state),requestDrafts:cloneRequest(requestDrafts),requestDraftDestinations:Object.fromEntries(requestDraftDestinations),requestBaselines:Object.fromEntries(requestBaselines),openTabs:[...openTabs],selectedTab}}
+function describeEditorChange(before,after){
+ const added=after.openTabs.filter(id=>!before.openTabs.includes(id)),removed=before.openTabs.filter(id=>!after.openTabs.includes(id));
+ if(added.length===1)return 'New request tab';if(removed.length===1)return 'Close request tab';
+ const oldCollections=before.state.collections||[],newCollections=after.state.collections||[];
+ if(oldCollections.length!==newCollections.length)return newCollections.length>oldCollections.length?'Add collection':'Delete collection';
+ const oldRequests=[...oldCollections.flatMap(c=>c.items||[]),...before.requestDrafts],newRequests=[...newCollections.flatMap(c=>c.items||[]),...after.requestDrafts];
+ if(oldRequests.length!==newRequests.length){const addedRequest=newRequests.some(item=>!oldRequests.some(old=>old.id===item.id));return addedRequest?'Add request':'Delete request'}
+ for(const collection of oldCollections){const next=newCollections.find(item=>item.id===collection.id);if(!next)continue;
+  if((collection.folders||[]).length!==(next.folders||[]).length)return (next.folders||[]).length>(collection.folders||[]).length?'Add folder':'Delete folder';
+  const priorIds=(collection.items||[]).map(item=>item.id),nextIds=(next.items||[]).map(item=>item.id);if(priorIds.some((id,index)=>nextIds[index]!==id))return 'Reorder requests';
+ }
+ for(const oldRequest of oldRequests){const next=newRequests.find(item=>item.id===oldRequest.id);if(!next)continue;
+  for(const [key,label] of [['params','parameter'],['headers','header'],['bodyFields','body field']]){
+   const oldRows=mapRows(oldRequest[key]),newRows=mapRows(next[key]);if(oldRows.length!==newRows.length)return newRows.length>oldRows.length?`Add ${label}`:`Delete ${label}`;
+   if(oldRows.some((row,index)=>row.enabled!==newRows[index]?.enabled))return `Toggle ${label}`;
+  }
+ }
+ const oldEnvironments=before.state.environments||[],newEnvironments=after.state.environments||[];
+ if(oldEnvironments.length!==newEnvironments.length)return newEnvironments.length>oldEnvironments.length?'Add environment':'Delete environment';
+ return 'Edit workspace';
+}
+function recordEditorChange(before,label){
+ if(workspaceUndo.restoring)return;
+ const after=editorSnapshot();if(JSON.stringify(before)===JSON.stringify(after))return;
+ workspaceUndo.undo.push({snapshot:before,label:label||describeEditorChange(before,after)});if(workspaceUndo.undo.length>100)workspaceUndo.undo.shift();workspaceUndo.redo=[];
+ const limit=appSettings.data?.undoHistoryLimit||100;
+ if(workspaceUndo.undo.length>limit)workspaceUndo.undo.splice(0,workspaceUndo.undo.length-limit);
+ if(workspaceUndo.redo.length>limit)workspaceUndo.redo.splice(0,workspaceUndo.redo.length-limit);
+ pushUndoMenuLabels();
+}
+function trimEditorHistory(){const limit=appSettings.data?.undoHistoryLimit||100;for(const history of [workspaceUndo.undo,workspaceUndo.redo])if(history.length>limit)history.splice(0,history.length-limit);for(const history of requestEditHistories.values())for(const stack of [history.undo,history.redo])if(stack.length>limit)stack.splice(0,stack.length-limit)}
+function restoreEditorSnapshot(redo){
+ const from=redo?workspaceUndo.redo:workspaceUndo.undo,to=redo?workspaceUndo.undo:workspaceUndo.redo;if(!from.length)return;
+ const current=editorSnapshot(),entry=from.pop(),target=entry.snapshot;to.push({snapshot:current,label:entry.label});trimEditorHistory();
+ workspaceUndo.restoring=true;
+ try{state=cloneRequest(target.state);requestDrafts=cloneRequest(target.requestDrafts);requestDraftDestinations.clear();for(const [id,destination] of Object.entries(target.requestDraftDestinations))requestDraftDestinations.set(id,cloneRequest(destination));requestBaselines.clear();for(const [id,baseline] of Object.entries(target.requestBaselines))requestBaselines.set(id,baseline===null?null:cloneRequest(baseline));openTabs=[...target.openTabs];selectedTab=target.selectedTab;response=tabResponses[selectedTab]||null;pendingRequestEdit=null;render();persist({defer:true});toast(`${redo?'Redid':'Undid'}: ${entry.label}`);pushUndoMenuLabels()}
+ finally{workspaceUndo.restoring=false}
+}
+// The native Edit menu mirrors whichever history will actually consume the
+// next Undo/Redo: the focused request editor first, then workspace changes.
+function pushUndoMenuLabels(){
+ // The native Edit menu shows which change Undo/Redo would apply next, so it
+ // must refresh whenever the stacks change and whenever the UI language does.
+ if(undoLabelTimer!==null){clearTimeout(undoLabelTimer);undoLabelTimer=null}
+ undoLabelTimer=setTimeout(()=>{
+  undoLabelTimer=null;
+  const request=selectedTab?reqs().find(x=>x.id===selectedTab):null;
+  const requestHistory=request?requestEditHistories.get(request.id):null;
+  const undo=requestHistory?.undo.length?requestHistory.undo.at(-1).label:workspaceUndo.undo.at(-1)?.label;
+  const redo=requestHistory?.redo.length?requestHistory.redo.at(-1).label:workspaceUndo.redo.at(-1)?.label;
+  const chinese=document.documentElement.lang==='zh-CN';
+  const labels=chinese?{'New request tab':'新建请求标签','Close request tab':'关闭请求标签','Add collection':'添加集合','Delete collection':'删除集合','Add request':'添加请求','Delete request':'删除请求','Add folder':'添加文件夹','Delete folder':'删除文件夹','Reorder requests':'调整请求顺序','Add parameter':'添加参数','Delete parameter':'删除参数','Toggle parameter':'切换参数','Edit request URL or parameters':'编辑请求地址或参数','Add header':'添加请求头','Delete header':'删除请求头','Toggle header':'切换请求头','Edit request headers':'编辑请求头','Add body field':'添加请求体字段','Delete body field':'删除请求体字段','Toggle body field':'切换请求体字段','Edit request body fields':'编辑请求体字段','Add environment':'添加环境','Delete environment':'删除环境','Edit workspace':'编辑工作区'}:{};
+  const format=(en,zh,label)=>label?`${chinese?zh:en}${label?': '+(labels[label]||label):''}`:null;
+  try{invoke('editor_undo_labels',{undo:format('Undo','撤销',undo),redo:format('Redo','重做',redo)})?.catch?.(()=>{})}catch{}
+ },120);
 }
 function refreshDirtyTabs(){document.getElementById('requestTabStrip')?.querySelectorAll('[data-select-tab]').forEach(tab=>{const dirty=isRequestDirty(tab.dataset.selectTab);tab.classList.toggle('is-dirty',dirty);tab.querySelector('.tab-dirty')?.setAttribute('aria-hidden',String(!dirty))})}
 const $=s=>/^#[\w-]+$/.test(s)?document.getElementById(s.slice(1)):document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -85,11 +158,15 @@ function normalizeWorkspaceAuth(workspace){
  for(const collection of workspace.collections||[])for(const request of collection.items||[])normalize(request);
  for(const request of workspace.history||[])normalize(request);
  for(const request of Object.values(workspace.editorSession?.requestBaselines||{}))normalize(request);
+ for(const request of workspace.editorSession?.draftRequests||[])normalize(request);
  return workspace;
 }
-function variableNames(){return Object.keys(environmentValues()).filter(Boolean);} function normalizeWorkspace(w){w.collections=w.collections||seed.collections;w.history=w.history||[];w.collections.forEach(c=>{c.items=c.items||[];c.folders=c.folders||[];c.items.forEach(r=>{if(!mapRows(r.params).length)paramsFromUrl(r);if(r.folderId===undefined)r.folderId=null})});w.environments=w.environments||[];w.mockServers=w.mockServers||[];w.monitors=w.monitors||[];w.webhooks=w.webhooks||[];w.deployedFlows=w.deployedFlows||[];return normalizeWorkspaceAuth(w);} const reqs=()=>state.collections.flatMap(c=>c.items);const current=()=>reqs().find(r=>r.id===selectedTab)||reqs()[0];function cancelScheduledPersistence(){if(persistTimer!==null)clearTimeout(persistTimer);persistTimer=null;persistencePending=false}
+function variableNames(){return Object.keys(environmentValues()).filter(Boolean);} function normalizeWorkspace(w){w.collections=w.collections||seed.collections;w.history=w.history||[];const normalizeRequest=r=>{if(!mapRows(r.params).length)paramsFromUrl(r);if(r.folderId===undefined)r.folderId=null};w.collections.forEach(c=>{c.items=c.items||[];c.folders=c.folders||[];c.items.forEach(normalizeRequest)});for(const draft of w.editorSession?.draftRequests||[])normalizeRequest(draft);w.environments=w.environments||[];w.mockServers=w.mockServers||[];w.monitors=w.monitors||[];w.webhooks=w.webhooks||[];w.deployedFlows=w.deployedFlows||[];return normalizeWorkspaceAuth(w);} const reqs=()=>[...state.collections.flatMap(c=>c.items),...requestDrafts];const current=()=>reqs().find(r=>r.id===selectedTab)||reqs()[0];function cancelScheduledPersistence(){if(persistTimer!==null)clearTimeout(persistTimer);persistTimer=null;persistencePending=false}
 function flushPersistence(strict=false){
  if(workspaceError){const error=Error(workspaceError);return strict?Promise.reject(error):Promise.resolve()}
+ // Keep background response/file saves from queuing an unconfirmed draft
+ // snapshot behind the explicit Save transaction.
+ if(saveInProgress){persistencePending=true;return Promise.resolve()}
  cancelScheduledPersistence();
  const save=invoke('save_workspace',{workspace:workspaceSnapshot(),workspaceId:workspaceCatalog.find(w=>w.active)?.id});lastPersist=save;save.catch(()=>{});
  return strict?save:save.catch(e=>toast(`保存失败：${e}`));
@@ -99,15 +176,17 @@ function persist({defer=false}={}){
  if(defer){persistencePending=true;if(persistTimer!==null)clearTimeout(persistTimer);persistTimer=setTimeout(()=>flushPersistence(),300);return lastPersist.catch(()=>{})}
  return flushPersistence();
 }
-function icon(name){return `<svg class="ui-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">${postmanIcons[name]||postmanIcons.folder}</svg>`}function toast(text){const n=document.createElement('div');n.className='notice';n.textContent=text;document.body.append(n);setTimeout(()=>n.remove(),2600)}
-function render({captureEnvironment=true}={}){closeHeaderSuggest();closeVariableSuggest();if(captureEnvironment&&showEnv&&$('#envName'))captureEnvDraft();if(workspaceError){renderWorkspaceRecovery();return}const r=reqs().find(x=>x.id===selectedTab);document.getElementById('importOverlay')?.remove();document.querySelector('#app').innerHTML=`<datalist id="variableSuggestions">${variableNames().map(x=>`<option value="{{${esc(x)}}}"></option>`).join('')}</datalist><datalist id="headerSuggestions">${headerKeySuggestions.map(value=>`<option value="${esc(value)}"></option>`).join('')}</datalist><div class="shell ${layout.sidebarVisible?'':'sidebar-hidden'} ${layout.sidebarSide==='right'?'sidebar-right':''}" style="--sidebar-width:${layout.sidebarWidth}px;--request-ratio:${layout.requestRatio}%"><header class="globalbar" data-tauri-drag-region><div class="window-controls-space" data-tauri-drag-region aria-hidden="true"></div><button id="workspaceMenu" class="workspace" aria-haspopup="menu" aria-expanded="${workspaceMenuOpen}">⌂　${esc(workspaceCatalog.find(w=>w.active)?.name||'My Workspace')}　⌄</button><button id="appSettings" class="app-settings-button" title="Settings (⌘,)" aria-label="Settings">${icon('settings')}</button></header><div class="body"><aside class="sidebar ${view==='services'?'services-sidebar':''} ${view==='collections'&&!collectionsExpanded?'collections-collapsed':''}"><div class="sidebar-toolbar">${nav('collections','Collections')}${nav('services','Services')}${nav('history','History')}${nav('git','Git')}</div><div class="filterrow"><label class="sidebar-filter">${icon('filter')}<input id="sidebarFilter" aria-label="Filter items" value="${esc(sidebarFilter)}"/></label><button id="addRequest" title="New request">${icon('add')}</button>${view==='services'?`<div class="services-actions"><button id="servicesMore" title="More panel actions" aria-label="More panel actions" aria-expanded="${servicesMenuOpen}">${icon('more')}</button>${servicesMenuOpen?'<div class="services-actions-menu" role="menu"><button id="importWorkspace" role="menuitem">Import…</button></div>':''}</div>`:`<button id="importWorkspace" title="Import collection or environment">${icon('import')}</button>`}</div>${sidebar()}</aside><div id="sidebarSplitter" class="sidebar-splitter" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" tabindex="0"></div><main id="requestCanvas" class="canvas ${isMockTab()?'mock-workspace':layout.twoPane?'two-pane':'stacked'}">${workspaceTabbar()}${serviceTabInfo(selectedTab)?servicePage():selectedTab===mockCreateTabId?mockDeployPage():selectedTab.startsWith('mock:')?mockDetailPage():r?requestWorkspace(r):emptyWorkspace()}</main></div><footer class="statusbar"><span>◒</span><span id="gitStatus">Git: checking…</span><span class="status-spacer"></span><button id="gitConfigure">Git repository</button><button id="gitSync">Push changes</button><div class="layout-controls"><button id="toggleSidebar" title="Toggle left sidebar (⌘\\)" aria-label="Toggle sidebar" aria-pressed="${layout.sidebarVisible}">◧</button><button id="toggleTwoPane" title="Two-pane response view (⌥⌘V)" aria-label="Two-pane response view" aria-pressed="${layout.twoPane}">◫</button><button id="layoutMenuButton" title="Layout options" aria-label="Layout options" aria-expanded="${layoutMenuOpen}">${icon('layout')}</button>${layoutMenuOpen?layoutMenu():''}</div></footer>${showEnv?envDialog():''}${showImport?importDialog():''}${showSnippet&&!isMockTab()&&r?snippetPanel():''}${showSave?saveDialog():''}${closePromptTarget?closePromptDialog():''}${treeMenu?treeMenuPanel():''}${entityDialog?entityDialogPanel():''}</div>`;mountImportDialog();bind();applyAppPreferences();localizeApplication();status()}
-function requestWorkspace(r){const pending=requestPending.has(r.id),canceling=requestCanceled.has(r.id);return `<header class="request-header"><div class="crumbs"><span>${esc(collectionName(r))} / <input id="requestName" class="request-name" aria-label="Request name" title="Click to rename request" value="${esc(r.name)}" readonly autocomplete="off" spellcheck="false"/></span><button class="save-button" id="save">${icon('save')} Save</button></div><div class="request-line"><select id="method" class="method-select">${[...new Set(['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS',r.method])].map(m=>`<option ${m===r.method?'selected':''}>${m}</option>`).join('')}</select><input id="url" class="url-input" value="${esc(r.url)}" list="variableSuggestions" placeholder="Enter URL or paste text"/><button id="send" class="send-button" ${canceling?'disabled ':''}${pending?'aria-busy="true"':''}>${canceling?'Cancelling…':pending?'Cancel':'Send'}</button><button id="codeSnippet" class="code-snippet-toggle" title="Code" aria-label="Code snippet" aria-pressed="${showSnippet}">&lt;/&gt;</button></div></header><div class="workbench"><section class="request-pane"><div class="builder-tabs">${['Docs','Params','Authorization','Headers','Body',...(r.tests||r.preRequestScript?['Scripts']:[]),'Settings'].map(t=>`<button data-builder="${t}" class="${activeTab===t?'active':''}">${t}${t==='Headers'&&mapRows(r.headers).filter(x=>x.key).length?` <b>${Object.keys(r.headers).length}</b>`:''}</button>`).join('')}</div><div class="builder-body">${builder(r)}</div></section><div id="responseSplitter" class="response-splitter" role="separator" aria-label="Resize request and response" aria-orientation="${layout.twoPane?'vertical':'horizontal'}" tabindex="0"></div><section class="response-pane"><div class="response-toolbar"><div><strong>Response</strong>${response?` <i class="ok-dot ${response.ok?'good':'bad'}"></i><span class="response-meta">${response.status}　${response.time_ms} ms</span>`:''}</div><div><button id="saveResponse">Save Response</button></div></div>${response?responsePanel():`<div class="response-empty"><div class="empty-logo">◇</div><strong>Send a request to get started</strong><span>The response will appear here.</span></div>`}</section></div>`}
-function workspaceTabbar(){return `<div class="tabbar"><div id="requestTabStrip" class="tabs-scroll" role="tablist" aria-label="Open requests">${openTabs.map(id=>{const q=reqs().find(x=>x.id===id),m=id.startsWith('mock:')?state.mockServers?.find(x=>x.id===id.slice(5)):null;const title=id===mockCreateTabId?'Deploy mock server':m?.name||q?.name||serviceTitle(id);if(!title)return '';return `<button class="request-tab ${id===selectedTab?'selected':''} ${q&&isRequestDirty(id)?'is-dirty':''}" data-select-tab="${esc(id)}" role="tab" aria-selected="${id===selectedTab}" title="${esc(title)}">${q?`<span class="method-tag ${q.method.toLowerCase()}">${esc(q.method)}</span>`:icon('services')}<span class="tab-title">${esc(title)}</span>${q?`<span class="tab-dirty" aria-label="Unsaved changes" aria-hidden="${!isRequestDirty(id)}"></span>`:''}<span class="tab-close" data-close-tab="${esc(id)}" role="button" aria-label="Close ${esc(title)}">${icon('close')}</span></button>`}).join('')}</div><button class="new-tab" id="newTab" title="New request">${icon('add')}</button><div class="tabbar-right"><div class="env-picker"><select class="env" id="envSelect" aria-label="Active environment"><option value="">No Environment</option>${state.environments.map(e=>`<option value="${e.id}" ${e.id===state.activeEnvironmentId?'selected':''}>${esc(e.name)}</option>`).join('')}</select><svg class="env-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div><button class="env-manager" id="envButton" title="Manage environments" aria-label="Manage environments"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 5h3m3 0h5m-11 6h7m3 0h1" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><circle cx="7" cy="5" r="1.5" stroke="currentColor" stroke-width="1.25"/><circle cx="11" cy="11" r="1.5" stroke="currentColor" stroke-width="1.25"/></svg></button></div></div>`}
+function icon(name){return `<svg class="ui-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">${postmanIcons[name]||postmanIcons.folder}</svg>`}function toast(text){const n=document.createElement('div');n.className='notice';const translations={'Undid: ':'已撤销：','Redid: ':'已重做：','New request tab':'新建请求标签','Close request tab':'关闭请求标签','Add parameter':'添加参数','Delete parameter':'删除参数','Toggle parameter':'切换参数','Edit request URL or parameters':'编辑请求地址或参数','Add header':'添加请求头','Delete header':'删除请求头','Toggle header':'切换请求头','Edit request headers':'编辑请求头','Add body field':'添加请求体字段','Delete body field':'删除请求体字段','Toggle body field':'切换请求体字段','Edit request body fields':'编辑请求体字段','Edit workspace':'编辑工作区'};n.textContent=document.documentElement.lang==='zh-CN'?text.replace(/^(Undid: |Redid: )(.*)$/,(_,prefix,label)=>translations[prefix]+(translations[label]||label)):text;document.body.append(n);setTimeout(()=>n.remove(),2600)}
+function render({captureEnvironment=true}={}){finishRequestTreeDrag();finishKeyRowDrag();closeHeaderSuggest();closeVariableSuggest();if(captureEnvironment&&showEnv&&$('#envName'))captureEnvDraft();if(workspaceError){renderWorkspaceRecovery();return}const r=reqs().find(x=>x.id===selectedTab);document.getElementById('importOverlay')?.remove();document.querySelector('#app').innerHTML=`<datalist id="variableSuggestions">${variableNames().map(x=>`<option value="{{${esc(x)}}}"></option>`).join('')}</datalist><datalist id="headerSuggestions">${headerKeySuggestions.map(value=>`<option value="${esc(value)}"></option>`).join('')}</datalist><div class="shell ${layout.sidebarVisible?'':'sidebar-hidden'} ${layout.sidebarSide==='right'?'sidebar-right':''}" style="--sidebar-width:${layout.sidebarWidth}px;--request-ratio:${layout.requestRatio}%"><header class="globalbar" data-tauri-drag-region><div class="window-controls-space" data-tauri-drag-region aria-hidden="true"></div><button id="workspaceMenu" class="workspace" aria-haspopup="menu" aria-expanded="${workspaceMenuOpen}">⌂　${esc(workspaceCatalog.find(w=>w.active)?.name||'My Workspace')}　⌄</button><button id="appSettings" class="app-settings-button" title="Settings (⌘,)" aria-label="Settings">${icon('settings')}</button></header><div class="body"><aside class="sidebar ${view==='services'?'services-sidebar':''} ${view==='collections'&&!collectionsExpanded?'collections-collapsed':''}"><div class="sidebar-toolbar">${nav('collections','Collections')}${nav('services','Services')}${nav('history','History')}${nav('git','Git')}</div><div class="filterrow"><label class="sidebar-filter">${icon('filter')}<input id="sidebarFilter" aria-label="${view==='history'?'Filter request history':'Filter items'}" placeholder="${view==='history'?'Request name, URL, or method':''}" value="${esc(sidebarFilter)}"/></label><button id="addRequest" title="New request">${icon('add')}</button>${view==='services'?`<div class="services-actions"><button id="servicesMore" title="More panel actions" aria-label="More panel actions" aria-expanded="${servicesMenuOpen}">${icon('more')}</button>${servicesMenuOpen?'<div class="services-actions-menu" role="menu"><button id="importWorkspace" role="menuitem">Import…</button></div>':''}</div>`:`<button id="importWorkspace" title="Import collection or environment">${icon('import')}</button>`}</div>${sidebar()}</aside><div id="sidebarSplitter" class="sidebar-splitter" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" tabindex="0"></div><main id="requestCanvas" class="canvas ${isMockTab()?'mock-workspace':layout.twoPane?'two-pane':'stacked'}">${workspaceTabbar()}${serviceTabInfo(selectedTab)?servicePage():selectedTab===mockCreateTabId?mockDeployPage():selectedTab.startsWith('mock:')?mockDetailPage():r?requestWorkspace(r):emptyWorkspace()}</main></div><footer class="statusbar"><span>◒</span><span id="gitStatus">Git: checking…</span><span class="status-spacer"></span><button id="gitConfigure">Git repository</button><button id="gitSync">Push changes</button><div class="layout-controls"><button id="toggleSidebar" title="Toggle left sidebar (⌘\\)" aria-label="Toggle sidebar" aria-pressed="${layout.sidebarVisible}">◧</button><button id="toggleTwoPane" title="Two-pane response view (⌥⌘V)" aria-label="Two-pane response view" aria-pressed="${layout.twoPane}">◫</button><button id="layoutMenuButton" title="Layout options" aria-label="Layout options" aria-expanded="${layoutMenuOpen}">${icon('layout')}</button>${layoutMenuOpen?layoutMenu():''}</div></footer>${showEnv?envDialog():''}${showImport?importDialog():''}${showSnippet&&!isMockTab()&&r?snippetPanel():''}${showSave?saveDialog():''}${closePromptTarget?closePromptDialog():''}${treeMenu?treeMenuPanel():''}${entityDialog?entityDialogPanel():''}</div>`;mountImportDialog();bind();applyAppPreferences();localizeApplication();status()}
+function requestWorkspace(r){const pending=requestPending.has(r.id),canceling=requestCanceled.has(r.id);return `<header class="request-header"><div class="crumbs"><span>${esc(collectionName(r))} / <input id="requestName" class="request-name" aria-label="Request name" title="Click to rename request" value="${esc(r.name)}" readonly autocomplete="off" spellcheck="false"/></span><div class="request-header-actions"><button class="save-button" id="save">${icon('save')} Save</button><button id="codeSnippet" class="code-snippet-toggle" title="Code" aria-label="Code snippet" aria-pressed="${showSnippet}"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5 4.5-3.5 3.5L5 11.5M11 4.5l3.5 3.5-3.5 3.5M9.5 2.5l-3 11" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div></div><div class="request-line"><select id="method" class="method-select">${[...new Set(['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS',r.method])].map(m=>`<option ${m===r.method?'selected':''}>${m}</option>`).join('')}</select><input id="url" class="url-input" value="${esc(r.url)}" list="variableSuggestions" placeholder="Enter URL or paste text"/><div class="send-control"><button id="send" class="send-button" ${canceling?'disabled ':''}${pending?'aria-busy="true"':''}>${canceling?'Cancelling…':pending?'Cancel':'Send'}</button><button id="sendMenuButton" class="send-menu-toggle" title="Send options" aria-label="Send options" aria-haspopup="menu" aria-controls="sendOptionsMenu" aria-expanded="false" ${pending?'disabled':''}><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div id="sendOptionsMenu" class="send-options-menu" role="menu" aria-label="Send options" hidden><button id="copyCurl" role="menuitem">Copy as cURL</button><button id="downloadResponse" role="menuitem" ${!response||pending||responseDownloadPending?'disabled':''}>Download response</button></div></div></div></header><div class="workbench"><section class="request-pane"><div class="builder-tabs">${['Docs','Params','Authorization','Headers','Body',...(r.tests||r.preRequestScript?['Scripts']:[]),'Settings'].map(t=>`<button data-builder="${t}" class="${activeTab===t?'active':''}">${t}${t==='Headers'&&mapRows(r.headers).filter(x=>x.key).length?` <b>${Object.keys(r.headers).length}</b>`:''}</button>`).join('')}</div><div class="builder-body">${builder(r)}</div></section><div id="responseSplitter" class="response-splitter" role="separator" aria-label="Resize request and response" aria-orientation="${layout.twoPane?'vertical':'horizontal'}" tabindex="0"></div><section class="response-pane"><div class="response-toolbar"><strong>Response</strong><div class="response-summary">${response?responseSummary():''}</div></div>${response?responsePanel():`<div class="response-empty"><div class="empty-logo">◇</div><strong>Send a request to get started</strong><span>The response will appear here.</span></div>`}</section></div>`}
+function workspaceTabTitle(id){const q=reqs().find(x=>x.id===id),m=id.startsWith('mock:')?state.mockServers?.find(x=>x.id===id.slice(5)):null;return id===mockCreateTabId?'Deploy mock server':m?.name||q?.name||serviceTitle(id)||''}
+function workspaceTabbar(){return `<div class="tabbar"><div id="requestTabStrip" class="tabs-scroll" role="tablist" aria-label="Open requests">${openTabs.map(id=>{const q=reqs().find(x=>x.id===id),m=id.startsWith('mock:')?state.mockServers?.find(x=>x.id===id.slice(5)):null;const title=workspaceTabTitle(id);if(!title)return '';return `<button class="request-tab ${id===selectedTab?'selected':''} ${q&&isRequestDirty(id)?'is-dirty':''}" data-select-tab="${esc(id)}" role="tab" aria-selected="${id===selectedTab}" title="${esc(title)}">${q?`<span class="method-tag ${q.method.toLowerCase()}">${esc(q.method)}</span>`:icon('services')}<span class="tab-title">${esc(title)}</span>${q?`<span class="tab-dirty" aria-label="Unsaved changes" aria-hidden="${!isRequestDirty(id)}"></span>`:''}<span class="tab-close" data-close-tab="${esc(id)}" role="button" aria-label="Close ${esc(title)}">${icon('close')}</span></button>`}).join('')}</div><button class="new-tab" id="newTab" title="New request">${icon('add')}</button><div class="tabbar-right"><div class="env-picker"><select class="env" id="envSelect" aria-label="Active environment"><option value="">No Environment</option>${state.environments.map(e=>`<option value="${e.id}" ${e.id===state.activeEnvironmentId?'selected':''}>${esc(e.name)}</option>`).join('')}</select><svg class="env-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div><button class="env-manager" id="envButton" title="Manage environments" aria-label="Manage environments"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 5h3m3 0h5m-11 6h7m3 0h1" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><circle cx="7" cy="5" r="1.5" stroke="currentColor" stroke-width="1.25"/><circle cx="11" cy="11" r="1.5" stroke="currentColor" stroke-width="1.25"/></svg></button></div></div>`}
 function selectWorkspaceTab(id){if(!openTabs.includes(id))return;try{sync()}catch(e){toast(e.message);return}selectedTab=id;if(id.startsWith('mock:'))selectedMockId=id.slice(5);response=tabResponses[id]||null;persist();render()}
 function removeWorkspaceTab(id){const index=openTabs.indexOf(id);if(index<0)return;openTabs.splice(index,1);delete tabResponses[id];if(id===mockCreateTabId)mockDraft=null;const service=serviceTabInfo(id);if(service?.id==='create')delete serviceDrafts[service.kind];if(!openTabs.length){selectedTab='';response=null;persist();render();return}if(selectedTab===id)selectedTab=openTabs[Math.max(0,index-1)];if(selectedTab.startsWith('mock:'))selectedMockId=selectedTab.slice(5);response=tabResponses[selectedTab]||null;persist();render()}
 function closeWorkspaceTab(id){try{sync()}catch(e){toast(e.message);return}const request=reqs().find(r=>r.id===id);if(isEmptyUnsavedRequest(request)){discardRequestAndClose(id);return}if(!id.startsWith('mock:')&&!id.startsWith('service:')&&request&&isRequestDirty(id)){if(alwaysDiscardUnsaved||appSettings.general.alwaysAskClosingUnsavedTabs===false){discardRequestAndClose(id);return}closePromptTarget=id;render();return}removeWorkspaceTab(id)}
 function discardRequestAndClose(id){
  const r=reqs().find(x=>x.id===id),baseline=requestBaselines.get(id);
+ if(requestDrafts.some(request=>request.id===id)){requestDrafts=requestDrafts.filter(request=>request.id!==id);requestDraftDestinations.delete(id);requestBaselines.delete(id)}
  if(r){const owner=state.collections.find(c=>c.items.some(x=>x.id===id));if(owner){const index=owner.items.findIndex(x=>x.id===id);if(baseline===null){owner.items.splice(index,1);requestBaselines.delete(id)}else if(baseline)owner.items[index]=cloneRequest(baseline)}}
  closePromptTarget=null;removeWorkspaceTab(id);
 }
@@ -144,15 +223,78 @@ function removeEntity(d){const {c,item}=entityRef(d.kind,d.collectionId,d.id);if
 function duplicateEntity(d){const {c,item}=entityRef(d.kind,d.collectionId,d.id);if(!c||!item)return;const clone=x=>JSON.parse(JSON.stringify(x));if(d.kind==='request'){const r={...clone(item),id:uniqueId('r'),name:item.name+' Copy'};c.items.push(r);setRequestBaseline(r);openTabs.push(r.id);selectedTab=r.id;response=null;revealFolder(c,r.folderId)}else{const folderIds=d.kind==='collection'?new Set(c.folders.map(f=>f.id)):folderDescendants(c,item.id),idMap=new Map([...folderIds].map(id=>[id,uniqueId('f')]));const folders=c.folders.filter(f=>folderIds.has(f.id)).map(f=>({...clone(f),id:idMap.get(f.id),parentId:idMap.get(f.parentId)||f.parentId||null}));const items=c.items.filter(r=>d.kind==='collection'||folderIds.has(r.folderId)).map(r=>({...clone(r),id:uniqueId('r'),folderId:idMap.get(r.folderId)||null}));if(d.kind==='collection'){const copy={...clone(c),id:uniqueId('c'),name:c.name+' Copy',folders,items};state.collections.push(copy);treeSelection={kind:'collection',collectionId:copy.id,id:copy.id}}else{folders.find(f=>f.id===idMap.get(item.id)).name=item.name+' Copy';c.folders.push(...folders);c.items.push(...items);revealFolder(c,item.parentId)}}for(const r of reqs())if(!requestBaselines.has(r.id))setRequestBaseline(r);sidebarFilter='';persist();render()}
 function moveEntity(d){const {c,item}=entityRef(d.kind,d.collectionId,d.id);const [targetId,folderId='']=d.destination.split(':');const target=state.collections.find(c=>c.id===targetId);if(!c||!item||!target)throw Error('Select a collection');if(folderId&&!target.folders.some(f=>f.id===folderId))throw Error('Select a valid folder');if(d.kind==='request'){if(c!==target){c.items=c.items.filter(r=>r.id!==item.id);target.items.push(item)}item.folderId=folderId||null;const baseline=requestBaselines.get(item.id);if(baseline)baseline.folderId=item.folderId}else{const ids=folderDescendants(c,item.id);if(c===target&&ids.has(folderId))throw Error('A folder cannot be moved inside itself');if(c!==target){target.folders.push(...c.folders.filter(f=>ids.has(f.id)));target.items.push(...c.items.filter(r=>ids.has(r.folderId)));c.folders=c.folders.filter(f=>!ids.has(f.id));c.items=c.items.filter(r=>!ids.has(r.folderId))}item.parentId=folderId||null}collapsedCollections.delete(target.id);revealFolder(target,folderId);treeSelection={kind:d.kind,id:item.id,collectionId:target.id};sidebarFilter=''}
 function confirmEntityDialog(){const d=entityDialog;if(!d)return;try{const {c,item}=entityRef(d.kind,d.collectionId,d.id);if(d.action==='delete')removeEntity(d);else if(d.action==='move')moveEntity(d);else{const name=$('#entityName').value.trim();if(!name)throw Error('Name is required');if(d.action==='create'){if(d.kind==='collection'){const created={id:uniqueId('c'),name,items:[],folders:[]};state.collections.push(created);treeSelection={kind:'collection',collectionId:created.id,id:created.id};if(d.fromSave)saveTarget={collectionId:created.id,folderId:null}}else{if(!c)throw Error('Collection no longer exists');const folder={id:uniqueId('f'),name,parentId:c.folders.some(f=>f.id===d.id)?d.id:null};c.folders.push(folder);collapsedCollections.delete(c.id);revealFolder(c,folder.parentId);treeSelection={kind:'folder',id:folder.id,collectionId:c.id};if(d.fromSave)saveTarget={collectionId:c.id,folderId:folder.id}}sidebarFilter=''}else{if(!item)throw Error('Item no longer exists');item.name=name;if(d.action==='edit')item.description=$('#entityDescription').value;if(d.kind==='request'){const baseline=requestBaselines.get(item.id);if(baseline){baseline.name=item.name;if(d.action==='edit')baseline.description=item.description}}}}entityDialog=null;persist();render();if(d.action==='delete')showDeletionUndo()}catch(e){d.error=e.message;$('#entityError').textContent=e.message}}
+function clearRequestDropIndicator(){document.querySelectorAll('.tree-drop-before,.tree-drop-after').forEach(row=>row.classList.remove('tree-drop-before','tree-drop-after'))}
+function finishRequestTreeDrag(){
+ const drag=requestTreeDrag;if(!drag)return null;
+ if(drag.frame!=null&&typeof cancelAnimationFrame==='function')cancelAnimationFrame(drag.frame);
+ try{if(drag.row.hasPointerCapture?.(drag.pointerId))drag.row.releasePointerCapture(drag.pointerId)}catch{}
+ drag.row.classList.remove('is-request-dragging');drag.preview?.remove();clearRequestDropIndicator();document.body.classList.remove('request-tree-dragging');requestTreeDrag=null;
+ return drag;
+}
+function requestTreeDropTarget(drag){
+ const tree=$('#collectionsTree');if(!tree?.isConnected||!drag.row.isConnected)return null;
+ const bounds=tree.getBoundingClientRect();if(drag.x<bounds.left||drag.x>bounds.right||drag.y<bounds.top||drag.y>bounds.bottom)return null;
+ const collection=state.collections.find(c=>c.id===drag.collectionId),source=collection?.items.find(r=>r.id===drag.id);if(!source)return null;
+ const siblingIds=new Set(collection.items.filter(r=>(r.folderId||null)===(source.folderId||null)).map(r=>r.id));
+ for(const row of tree.querySelectorAll('[data-entity-kind="request"]')){
+  if(row===drag.row||row.dataset.collectionId!==drag.collectionId||!siblingIds.has(row.dataset.entityId))continue;
+  const rect=row.getBoundingClientRect();if(drag.y>=rect.top&&drag.y<=rect.bottom)return {row,id:row.dataset.entityId,after:drag.y>=rect.top+rect.height/2};
+ }
+ return null;
+}
+function updateRequestTreeDrag(){
+ const drag=requestTreeDrag;if(!drag?.active)return;
+ if(!drag.row.isConnected){drag.target=null;finishRequestTreeDrag();return}
+ if(drag.preview){drag.preview.style.left=`${drag.x+12}px`;drag.preview.style.top=`${drag.y+12}px`}
+ clearRequestDropIndicator();drag.target=requestTreeDropTarget(drag);if(drag.target)drag.target.row.classList.add(drag.target.after?'tree-drop-after':'tree-drop-before');
+}
+function scrollRequestTreeDrag(){
+ const drag=requestTreeDrag;if(!drag?.active)return;drag.frame=null;
+ const tree=$('#collectionsTree');if(!tree?.isConnected){finishRequestTreeDrag();return}
+ const bounds=tree.getBoundingClientRect(),edge=36;
+ const speed=drag.x<bounds.left||drag.x>bounds.right||drag.y<bounds.top||drag.y>bounds.bottom?0:drag.y<bounds.top+edge?-Math.ceil((bounds.top+edge-drag.y)/edge*12):drag.y>bounds.bottom-edge?Math.ceil((drag.y-bounds.bottom+edge)/edge*12):0;
+ if(!speed)return;const previous=tree.scrollTop;tree.scrollTop+=speed;updateRequestTreeDrag();
+ if(tree.scrollTop!==previous&&typeof requestAnimationFrame==='function')drag.frame=requestAnimationFrame(scrollRequestTreeDrag);
+}
+function reorderTreeRequest(drag){
+ const collection=state.collections.find(c=>c.id===drag.collectionId),source=collection?.items.find(r=>r.id===drag.id),target=collection?.items.find(r=>r.id===drag.target?.id);
+ if(!source||!target||source===target||(source.folderId||null)!==(target.folderId||null))return false;
+ const before=collection.items.map(r=>r.id).join('\0');collection.items.splice(collection.items.indexOf(source),1);collection.items.splice(collection.items.indexOf(target)+(drag.target.after?1:0),0,source);
+ if(collection.items.map(r=>r.id).join('\0')===before)return false;
+ persist();refreshDirtyTabs();const tree=$('#collectionsTree');if(tree){const scroll=tree.scrollTop;tree.innerHTML=collectionTree();bindCollectionActions();localizeApplication();tree.scrollTop=scroll}return true;
+}
+function beginRequestTreeDrag(event,row){
+ if(event.button!==0||event.isPrimary===false||event.target.closest('[data-tree-menu]')||showEnv||showImport||showSave||entityDialog||closePromptTarget)return;
+ finishRequestTreeDrag();requestTreeDrag={pointerId:event.pointerId,row,id:row.dataset.entityId,collectionId:row.dataset.collectionId,startX:event.clientX,startY:event.clientY,x:event.clientX,y:event.clientY,active:false,frame:null,target:null};
+}
+document.addEventListener('pointermove',event=>{
+ const drag=requestTreeDrag;if(!drag||event.pointerId!==drag.pointerId)return;drag.x=event.clientX;drag.y=event.clientY;
+ if(!drag.active){if(Math.hypot(drag.x-drag.startX,drag.y-drag.startY)<5)return;try{sync({deferSave:true})}catch(error){finishRequestTreeDrag();toast(error.message);return}drag.active=true;try{drag.row.setPointerCapture?.(drag.pointerId)}catch{}drag.row.classList.add('is-request-dragging');document.body.classList.add('request-tree-dragging');const item=state.collections.find(c=>c.id===drag.collectionId)?.items.find(r=>r.id===drag.id);drag.preview=document.createElement('div');drag.preview.className='tree-drag-preview';drag.preview.setAttribute('data-no-translate','');drag.preview.textContent=`${item?.method||'GET'}  ${item?.name||''}`;document.body.append(drag.preview)}
+ event.preventDefault();updateRequestTreeDrag();if(drag.frame==null&&typeof requestAnimationFrame==='function')drag.frame=requestAnimationFrame(scrollRequestTreeDrag);
+},{passive:false});
+document.addEventListener('pointerup',event=>{const drag=requestTreeDrag;if(!drag||event.pointerId!==drag.pointerId)return;if(drag.active){event.preventDefault();drag.x=event.clientX;drag.y=event.clientY;updateRequestTreeDrag();requestTreeSuppressClickUntil=Date.now()+350}finishRequestTreeDrag();if(drag.active&&drag.target)reorderTreeRequest(drag)});
+document.addEventListener('pointercancel',event=>{if(requestTreeDrag?.pointerId===event.pointerId)finishRequestTreeDrag()});
+document.addEventListener('keydown',event=>{if(event.key==='Escape'&&requestTreeDrag){const active=requestTreeDrag.active;finishRequestTreeDrag();if(active){event.preventDefault();event.stopImmediatePropagation();requestTreeSuppressClickUntil=Date.now()+350}}},true);
+document.addEventListener('click',event=>{if(Date.now()<requestTreeSuppressClickUntil&&event.target.closest('#collectionsTree')){event.preventDefault();event.stopImmediatePropagation()}},true);
+window.addEventListener('blur',()=>finishRequestTreeDrag());
 function bindCollectionActions(){
  const collectionsToggle=$('#toggleCollections');if(collectionsToggle)collectionsToggle.onclick=()=>{sync();collectionsExpanded=!collectionsExpanded;render()};
- document.querySelectorAll('.tree-row').forEach(row=>{row.oncontextmenu=e=>{e.preventDefault();openTreeMenu(row,e.clientX,e.clientY)};row.querySelector('[data-tree-menu]').onclick=e=>{e.stopPropagation();const rect=e.currentTarget.getBoundingClientRect();openTreeMenu(row,rect.right,rect.bottom)}});
+ document.querySelectorAll('[data-open-request]').forEach(button=>button.onclick=()=>openRequest(button.dataset.openRequest));
+ document.querySelectorAll('[data-toggle-collection]').forEach(button=>button.onclick=()=>{sync();const id=button.dataset.toggleCollection;treeSelection={kind:'collection',id,collectionId:id};collapsedCollections.has(id)?collapsedCollections.delete(id):collapsedCollections.add(id);render()});
+ document.querySelectorAll('.tree-row').forEach(row=>{if(row.dataset.entityKind==='request'){row.onpointerdown=event=>beginRequestTreeDrag(event,row);row.ondragstart=event=>event.preventDefault()}row.oncontextmenu=e=>{finishRequestTreeDrag();e.preventDefault();openTreeMenu(row,e.clientX,e.clientY)};row.querySelector('[data-tree-menu]').onclick=e=>{e.stopPropagation();const rect=e.currentTarget.getBoundingClientRect();openTreeMenu(row,rect.right,rect.bottom)}});
  document.querySelectorAll('[data-toggle-folder]').forEach(button=>button.onclick=()=>{sync();const row=button.closest('.tree-row'),id=button.dataset.toggleFolder;treeSelection={kind:'folder',id,collectionId:row.dataset.collectionId};expandedFolders.has(id)?expandedFolders.delete(id):expandedFolders.add(id);render()});
+ document.querySelectorAll('#collectionsTree .tree-row>button:not([data-tree-menu])').forEach(button=>button.onkeydown=event=>{
+  if(!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(event.key))return;
+  const nodes=[...document.querySelectorAll('#collectionsTree .tree-row>button:not([data-tree-menu])')],index=nodes.indexOf(button);
+  if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();nodes[index+(event.key==='ArrowDown'?1:-1)]?.focus();return}
+  if(event.key==='ArrowRight'&&(button.hasAttribute('data-toggle-folder')||button.hasAttribute('data-toggle-collection'))&&button.getAttribute('aria-expanded')==='false'){event.preventDefault();button.click()}
+  if(event.key==='ArrowLeft'&&(button.hasAttribute('data-toggle-folder')||button.hasAttribute('data-toggle-collection'))&&button.getAttribute('aria-expanded')==='true'){event.preventDefault();button.click()}
+ });
  document.querySelectorAll('[data-tree-action]').forEach(button=>button.onclick=()=>{const d=treeMenu,action=button.dataset.treeAction;treeMenu=null;if(action==='add-request'){newRequest(d.collectionId,d.kind==='folder'?d.id:null);return}if(action==='add-folder'){openEntityDialog('create','folder',d.collectionId,d.kind==='folder'?d.id:null);return}if(action==='duplicate'){duplicateEntity(d);return}openEntityDialog(action,d.kind,d.collectionId,d.id)});
  $('[data-dismiss-tree-menu]')?.addEventListener('click',()=>{treeMenu=null;render()});$('#emptyNewRequest')?.addEventListener('click',()=>newRequest());
  if(entityDialog){$('.entity-modal').onsubmit=e=>{e.preventDefault();confirmEntityDialog()};const close=()=>{entityDialog=null;render()};$('#entityClose').onclick=$('#entityCancel').onclick=close;$('#entityDestination')?.addEventListener('change',e=>{entityDialog.destination=e.target.value});$('#entityName')?.addEventListener('input',e=>{entityDialog.name=e.target.value})}
 }
-document.addEventListener('keydown',e=>{if(e.key==='Escape'){if(entityDialog){entityDialog=null;render();return}if(treeMenu){treeMenu=null;render();return}}if(e.target?.closest?.('input,textarea,select,[contenteditable=true]')||entityDialog||showImport||showSave||showEnv||closePromptTarget||view!=='collections'||!treeSelection)return;const d=treeSelection;if((e.metaKey||e.ctrlKey)&&['e','d'].includes(e.key.toLowerCase())){e.preventDefault();sync();if(e.key.toLowerCase()==='e')openEntityDialog('rename',d.kind,d.collectionId,d.id);else duplicateEntity(d)}else if(e.key==='Backspace'||e.key==='Delete'){e.preventDefault();openEntityDialog('delete',d.kind,d.collectionId,d.id)}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){if(entityDialog){entityDialog=null;render();return}if(treeMenu){treeMenu=null;render();return}}if(e.target?.closest?.('input,textarea,select,[contenteditable=true],[role=textbox]')||entityDialog||showImport||showSave||showEnv||closePromptTarget||view!=='collections'||!treeSelection)return;const d=treeSelection;if((e.metaKey||e.ctrlKey)&&['e','d'].includes(e.key.toLowerCase())){e.preventDefault();sync();if(e.key.toLowerCase()==='e')openEntityDialog('rename',d.kind,d.collectionId,d.id);else duplicateEntity(d)}else if(e.key==='Backspace'||e.key==='Delete'){e.preventDefault();openEntityDialog('delete',d.kind,d.collectionId,d.id)}});
 
 function collectionItems(c,open){if(!open)return '';const query=sidebarFilter.trim().toLowerCase(),all=c.name.toLowerCase().includes(query);const folders=c.folders||[];const folderMatches=(f,seen=new Set())=>{if(seen.has(f.id))return false;const next=new Set(seen).add(f.id);return f.name.toLowerCase().includes(query)||c.items.some(r=>r.folderId===f.id&&r.name.toLowerCase().includes(query))||folders.some(child=>child.parentId===f.id&&folderMatches(child,next))};
  const renderBranch=(folderId=null,depth=0,inherited=all,seen=new Set())=>{const rows=[];for(const f of folders.filter(f=>(f.parentId||null)===folderId)){if(seen.has(f.id)||(!inherited&&!folderMatches(f)))continue;const expanded=query?true:expandedFolders.has(f.id);rows.push(treeRow('folder',c,f,`<button class="collection-folder" data-toggle-folder="${esc(f.id)}" aria-expanded="${expanded}"><span class="chevron">${expanded?'⌄':'›'}</span>${icon('folder')}<span class="tree-label">${esc(f.name)}</span></button>`,depth));if(expanded)rows.push(renderBranch(f.id,depth+1,inherited||f.name.toLowerCase().includes(query),new Set(seen).add(f.id)))}for(const r of c.items.filter(r=>(r.folderId||null)===folderId)){if(!inherited&&!r.name.toLowerCase().includes(query))continue;rows.push(treeRow('request',c,r,`<button class="tree-request ${r.id===selectedTab?'selected':''}" data-open-request="${esc(r.id)}"><span class="tree-method ${esc(r.method.toLowerCase())}">${esc(r.method)}</span><span class="tree-label">${esc(r.name)}</span></button>`,depth))}return rows.join('')};return renderBranch()}
@@ -171,8 +313,8 @@ function environmentValues(r=current(),environment=activeEnv()){const c=state.co
 function highlighted(value,json=false){const env=environmentValues();const token=/\{\{[^{}]*\}\}|"(?:\\.|[^"\\])*"|\b(?:true|false|null)\b|-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/g;let result='',last=0;for(const match of value.matchAll(token)){result+=esc(value.slice(last,match.index));const text=match[0];if(text.startsWith('{{')){const key=text.slice(2,-2).trim(),known=Object.hasOwn(env,key);result+=`<mark class="variable-token ${known?'resolved':'unresolved'}" title="${esc(known?key+': '+env[key]:'Unresolved variable: '+key)}">${esc(text)}</mark>`}else if(json){const cls=text.startsWith('"')?(/^\s*:/.test(value.slice(match.index+text.length))?'json-key':'json-string'):/^(true|false|null)$/.test(text)?'json-literal':'json-number';result+=`<span class="${cls}">${highlightVariables(text)}</span>`}else result+=highlightVariables(text);last=match.index+text.length}return result+esc(value.slice(last))}
 function highlightVariables(text){const env=environmentValues();return text.split(/(\{\{[^{}]*\}\})/g).map(part=>{if(!/^\{\{[^{}]*\}\}$/.test(part))return esc(part);const key=part.slice(2,-2).trim(),known=Object.hasOwn(env,key);return `<mark class="variable-token ${known?'resolved':'unresolved'}" title="${esc(known?key+': '+env[key]:'Unresolved variable: '+key)}">${esc(part)}</mark>`}).join('')}
 function rawEditor(value,id='body'){const json=id==='graphqlVariables'||(id==='body'&&(current().rawFormat||'JSON')==='JSON');return `<div class="raw-editor"><div class="code-gutter" aria-hidden="true">${value.split('\n').map((_,i)=>i+1).join('\n')}</div><div class="code-surface"><pre class="code-highlight" aria-hidden="true">${highlighted(value,json)}\n</pre><textarea id="${id}" data-json="${json}" aria-label="${id==='body'?'Request body':id}" spellcheck="false">${esc(value)}</textarea></div></div>`}
-function closeHeaderSuggest(){document.querySelector('.header-suggestions')?.remove();activeHeaderSuggest=null}
-function chooseHeaderSuggestion(value){const input=activeHeaderSuggest?.input;if(!input)return;input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));closeHeaderSuggest();input.focus()}
+function closeHeaderSuggest(){document.querySelectorAll('.header-suggestions').forEach(menu=>menu.remove());if(activeHeaderSuggest){activeHeaderSuggest.input?.removeAttribute('aria-controls');activeHeaderSuggest.input?.removeAttribute('aria-activedescendant');activeHeaderSuggest.input?.setAttribute('aria-expanded','false')}activeHeaderSuggest=null}
+function chooseHeaderSuggestion(value){const input=activeHeaderSuggest?.input;if(!input)return;beginRequestEdit(input,'insertReplacementText',true);input.value=value;input.setSelectionRange(value.length,value.length);input.dispatchEvent(new Event('input',{bubbles:true}));closeHeaderSuggest();input.focus()}
 function renderHeaderSuggest(input){if(appSettings.general.variableAutocomplete===false){closeHeaderSuggest();return}const query=input.value.trim().toLowerCase(),matches=headerKeySuggestions.filter(value=>!query||value.toLowerCase().includes(query)).slice(0,80);if(!matches.length){closeHeaderSuggest();return}let menu=document.querySelector('.header-suggestions');if(!menu){menu=document.createElement('div');menu.className='header-suggestions';menu.setAttribute('role','listbox');document.body.append(menu)}const rect=input.getBoundingClientRect();menu.style.left=`${rect.left}px`;menu.style.top=`${rect.bottom+2}px`;menu.style.width=`${Math.max(rect.width,260)}px`;menu.innerHTML=matches.map((value,index)=>`<button type="button" role="option" data-header-suggestion="${esc(value)}" aria-selected="${index===0}">${esc(value)}</button>`).join('');activeHeaderSuggest={input,index:0,items:matches};menu.querySelectorAll('[data-header-suggestion]').forEach(button=>button.onmousedown=event=>{event.preventDefault();chooseHeaderSuggestion(button.dataset.headerSuggestion)})}
 function moveHeaderSuggest(delta){const state=activeHeaderSuggest,menu=document.querySelector('.header-suggestions');if(!state||!menu)return;state.index=(state.index+delta+state.items.length)%state.items.length;menu.querySelectorAll('[role=option]').forEach((button,index)=>button.setAttribute('aria-selected',String(index===state.index)));menu.querySelector('[aria-selected="true"]')?.scrollIntoView?.({block:'nearest'})}
 function bindHeaderSuggestions(){document.querySelectorAll('[data-header-key]').forEach(input=>{const persistInput=input.oninput;input.onfocus=()=>renderHeaderSuggest(input);input.oninput=event=>{persistInput?.call(input,event);renderHeaderSuggest(input)};input.onkeydown=event=>{if(!document.querySelector('.header-suggestions')){if(event.key==='ArrowDown')renderHeaderSuggest(input);return}if(event.key==='ArrowDown'){event.preventDefault();moveHeaderSuggest(1)}else if(event.key==='ArrowUp'){event.preventDefault();moveHeaderSuggest(-1)}else if(event.key==='Enter'){event.preventDefault();const state=activeHeaderSuggest;if(state)chooseHeaderSuggestion(state.items[state.index])}else if(event.key==='Escape'){event.preventDefault();closeHeaderSuggest()}};input.onblur=()=>setTimeout(()=>{if(!document.querySelector('.header-suggestions:hover'))closeHeaderSuggest()},120)})}
@@ -186,13 +328,14 @@ function variableContext(input){
  return {start:open,end:replaceEnd,query};
 }
 function closeVariableSuggest(){
- document.querySelector('.variable-suggestions')?.remove();
+ document.querySelectorAll('.variable-suggestions').forEach(menu=>menu.remove());
  const input=activeVariableSuggest?.input;if(input){input.removeAttribute('aria-controls');input.removeAttribute('aria-activedescendant');input.setAttribute('aria-expanded','false')}
  activeVariableSuggest=null;
 }
 function selectVariableSuggestion(name){
  const state=activeVariableSuggest,input=state?.input;if(!input||!input.isConnected)return;
  const context=variableContext(input);if(!context){closeVariableSuggest();return}
+ beginRequestEdit(input,'insertReplacementText',true);
  const value='{{'+name+'}}';input.setRangeText(value,context.start,context.end,'end');
  input.dispatchEvent(new Event('input',{bubbles:true}));closeVariableSuggest();input.focus();
 }
@@ -203,7 +346,7 @@ function moveVariableSuggest(delta){
  const selected=menu.querySelector('[aria-selected=true]');state.input.setAttribute('aria-activedescendant',selected.id);selected.scrollIntoView?.({block:'nearest'});
 }
 function renderVariableSuggest(input){
- const context=variableContext(input);if(appSettings.general.variableAutocomplete===false||input.readOnly||!context||!input.isConnected){closeVariableSuggest();return}
+ const context=variableContext(input);if(appSettings.general.variableAutocomplete===false||input.readOnly||!context||!input.isConnected){if(activeVariableSuggest?.input===input)closeVariableSuggest();return}
  const query=context.query.toLowerCase(),matches=variableNames().filter(name=>name.toLowerCase().includes(query));
  if(!matches.length){closeVariableSuggest();return}
  closeHeaderSuggest();let menu=document.querySelector('.variable-suggestions');
@@ -258,8 +401,51 @@ function bindHighlights(){
 
 function beautifyBody(){const t=$('#body');if(!t)return;const error=$('#bodyError');try{const formatted=JSON.stringify(JSON.parse(t.value),null,appSettings.general.editorIndentation==='tabs'?'\t':appSettings.general.editorTabSize||2);t.value=formatted;t.dispatchEvent(new Event('input'));current().body=formatted;persist();error.textContent='';t.removeAttribute('aria-invalid')}catch(e){error.textContent='Invalid JSON: '+e.message;t.setAttribute('aria-invalid','true')}}
 function responseBodyText(){const value=response?.body??'';if(typeof value==='string')return value;try{return JSON.stringify(value,null,2)}catch{return String(value)}}
-function responsePanel(){let body=responseBodyText(),isJson=false;if(responseView==='Pretty'||appSettings.general.responseFormat==='json'&&responseView!=='Raw'){try{const parsed=JSON.parse(body);body=JSON.stringify(parsed,null,2);isJson=true}catch{}}if(responseView==='Headers')return `<div class="response-headers">${Object.entries(response.headers||{}).map(([k,v])=>`<div><strong>${esc(k)}</strong><span>${esc(v)}</span></div>`).join('')}</div>`+responseTabs();const rendered=isJson?highlighted(body,true):esc(body);return responseTabs()+`<pre class="response-code" tabindex="0" role="textbox" aria-label="Response body" data-response-code>${rendered}</pre>`}
-function responseTabs(){return `<div class="response-tabs">${['Pretty','Raw','Headers'].map(t=>`<button data-response-view="${t}" class="${responseView===t?'active':''}">${t}</button>`).join('')}<span></span><span>${response.size||new TextEncoder().encode(response.body).length} B</span></div>`}
+function responseContentType(){const entry=Object.entries(response?.headers||{}).find(([key])=>key.toLowerCase()==='content-type');return String(entry?.[1]||'').toLowerCase()}
+function detectedResponseFormat(){const type=responseContentType();if(/(?:application\/[^;]+\+json|application\/json|text\/json)/.test(type))return 'JSON';if(/(?:text\/html|application\/xhtml\+xml)/.test(type))return 'HTML';if(/(?:application\/xml|text\/xml|\+xml)/.test(type))return 'XML';if(/(?:yaml|yml)/.test(type))return 'YAML';if(/(?:javascript|ecmascript)/.test(type))return 'JavaScript';if(/(?:markdown)/.test(type))return 'Markdown';const body=responseBodyText().trim();try{JSON.parse(body);return 'JSON'}catch{}if(/^<!doctype\s+html|^<html[\s>]/i.test(body))return 'HTML';if(/^\s*</.test(body))return 'XML';if(/^(?:---\s*\n)?[\w.-]+\s*:\s*\S/m.test(body))return 'YAML';return 'Text'}
+function activeResponseFormat(){return responseBodyFormat==='Auto'?detectedResponseFormat():responseBodyFormat}
+function responseIsHtml(){return activeResponseFormat()==='HTML'}
+function prettyXml(source){const tokens=source.replace(/>\s*</g,'><').match(/<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<!DOCTYPE[^>]*>|<[^>]+>|[^<]+/gi)||[];let depth=0;return tokens.map(token=>{const value=token.trim();if(!value)return '';if(/^<\//.test(value))depth=Math.max(0,depth-1);const line=`${'  '.repeat(depth)}${value}`;if(/^<[^!?/][^>]*[^/]?>$/.test(value)&&!/^<[^>]+>.*<\//.test(value))depth++;return line}).join('\n')}
+function formatResponseHex(source){const bytes=new TextEncoder().encode(source);return Array.from({length:Math.ceil(bytes.length/16)},(_,row)=>{const chunk=bytes.slice(row*16,row*16+16),hex=[...chunk].map(byte=>byte.toString(16).padStart(2,'0')).join(' ').padEnd(47,' '),text=[...chunk].map(byte=>byte>=32&&byte<=126?String.fromCharCode(byte):'.').join('');return `${(row*16).toString(16).padStart(8,'0')}  ${hex}  ${text}`}).join('\n')}
+function highlightResponseCode(source,format){const safe=esc(source);if(format==='XML'||format==='HTML')return safe.replace(/(&lt;\/?[\w:.-]+\b[^&]*?&gt;)/g,'<span class="response-markup">$1</span>');if(format==='YAML')return safe.split('\n').map(line=>line.replace(/^([\s-]*)([^:#\n][^:\n]*)(:)(.*)$/,(match,indent,key,colon,value)=>`${indent}<span class="response-yaml-key">${key}</span>${colon}<span class="response-yaml-value">${value}</span>`)).join('\n');if(format==='JavaScript')return safe.replace(/(&quot;(?:\\.|[^&])*?&quot;|'(?:\\.|[^'])*')|\b(const|let|var|function|return|if|else|async|await|new|throw|class|true|false|null|undefined)\b/g,(match,string,keyword)=>string?`<span class="response-js-string">${string}</span>`:`<span class="response-js-keyword">${keyword}</span>`);return safe}
+function markdownHtml(markdown){const escape=esc;return markdown.split(/\n{2,}/).map(block=>{const text=block.trim();if(!text)return '';const heading=text.match(/^(#{1,6})\s+(.+)$/);if(heading){const level=heading[1].length;return `<h${level}>${escape(heading[2])}</h${level}>`}if(/^[-*+]\s/m.test(text))return `<ul>${text.split('\n').map(line=>line.match(/^[-*+]\s+(.*)$/)).filter(Boolean).map(match=>`<li>${escape(match[1])}</li>`).join('')}</ul>`;if(/^```/.test(text))return `<pre>${escape(text.replace(/^```[^\n]*\n?|\n?```$/g,''))}</pre>`;return `<p>${escape(text).replace(/\n/g,'<br>')}</p>`}).join('')}
+function responseJsonTree(value,path='$',level=0){
+ if(value===null||typeof value!=='object')return `<span class="json-tree-value ${value===null?'null':typeof value}">${esc(JSON.stringify(value))}</span>`;
+ const entries=Array.isArray(value)?value.map((item,index)=>[String(index),item]):Object.entries(value),open=!responseJsonCollapsed.has(path),array=Array.isArray(value),indent='  '.repeat(level),childIndent='  '.repeat(level+1),left=array?'[':'{',right=array?']':'}';
+ const children=entries.map(([key,item],index)=>`\n${childIndent}${array?'':`<span class="json-key">${esc(JSON.stringify(key))}</span>: `}${responseJsonTree(item,`${path}.${key}`,level+1)}${index<entries.length-1?',':''}`).join('');
+ return `<span class="json-tree-node"><button class="json-tree-toggle" data-json-toggle="${esc(path)}" aria-expanded="${open}" title="${open?'Collapse':'Expand'}"></button>${left}${open?entries.length?`<span class="json-tree-children">${children}\n${indent}</span>`:'':`<span class="json-tree-collapsed">${entries.length} ${entries.length===1?'item':'items'}</span>`}${right}</span>`;
+}
+function formatResponseSize(bytes){const units=['B','KB','MB','GB','TB'];let value=bytes,index=0;while(value>=1024&&index<units.length-1){value/=1024;index++}return `${index?Number(value.toFixed(2)):value} ${units[index]}`}
+function responseSummary(){const size=Number.isFinite(response?.size)&&response.size>=0?response.size:new TextEncoder().encode(responseBodyText()).length;return `<span class="response-status ${response.ok?'good':'bad'}" data-no-translate>${esc(response.status)}</span><button class="response-time response-timing-link" data-show-timing title="Response timing">${esc(response.time_ms??0)} ms</button><span class="response-size" title="Response body size">${formatResponseSize(size)}</span>`}
+function responseCookies(){
+ const headers=response?.headers||{},raw=Array.isArray(response?.set_cookie_headers)?response.set_cookie_headers:Object.entries(headers).filter(([key])=>key.toLowerCase()==='set-cookie').flatMap(([,value])=>Array.isArray(value)?value:[value]);
+ return raw.filter(value=>typeof value==='string').flatMap(value=>value.split(/,(?=\s*[^\s;,=]+\s*=)/)).flatMap(line=>{
+  const [pair,...parts]=line.split(';'),equals=pair.indexOf('=');if(equals<=0)return [];
+  const attributes={};for(const part of parts){const index=part.indexOf('='),key=(index<0?part:part.slice(0,index)).trim().toLowerCase();attributes[key]=index<0?true:part.slice(index+1).trim()}
+  let host='',path='/';try{const url=new URL(response.response_url||'');host=url.hostname;const end=url.pathname.lastIndexOf('/');if(end>0)path=url.pathname.slice(0,end)}catch{}
+  return [{name:pair.slice(0,equals).trim(),value:pair.slice(equals+1).trim(),domain:attributes.domain||host,path:attributes.path||path,expires:attributes.expires||(attributes['max-age']!==undefined?`Max-Age=${attributes['max-age']}`:'Session'),httpOnly:attributes.httponly===true,secure:attributes.secure===true,sameSite:attributes.samesite||''}];
+ });
+}
+function responseCookiesPanel(){const cookies=responseCookies();return cookies.length?`<div class="response-cookies"><table><thead><tr>${['Name','Value','Domain','Path','Expires','HttpOnly','Secure','SameSite'].map(label=>`<th>${label}</th>`).join('')}</tr></thead><tbody data-no-translate>${cookies.map(cookie=>`<tr>${['name','value','domain','path','expires','httpOnly','secure','sameSite'].map(key=>`<td data-cookie-field="${key}">${esc(typeof cookie[key]==='boolean'?(cookie[key]?'✓':'—'):cookie[key]||'—')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`:'<div class="response-cookies-empty">No cookies in this response</div>'}
+function responsePanel(){if(responseView==='Timing')return responseTabs()+responseTimingPanel();if(responseView==='Cookies')return responseTabs()+responseCookiesPanel();if(responseView==='Headers')return responseTabs()+`<div class="response-headers">${Object.entries(response.headers||{}).map(([k,v])=>`<div><strong>${esc(k)}</strong><span>${esc(v)}</span></div>`).join('')}</div>`;const format=activeResponseFormat(),body=responseBodyText(),preview=responseView==='Preview';if(preview&&(format==='HTML'||format==='Markdown')){const source=format==='Markdown'?`<!doctype html><meta charset="utf-8"><style>body{font:14px/1.6 -apple-system,BlinkMacSystemFont,sans-serif;padding:24px;color:#222}pre{background:#f4f4f4;padding:12px;overflow:auto}</style>${markdownHtml(body)}`:body;return responseTabs()+responseBodyTools()+`<iframe class="response-html-preview" title="${format} response preview" sandbox="" referrerpolicy="no-referrer" srcdoc="${esc(source)}"></iframe>`}const isRaw=responseView==='Raw';if(format==='JSON'&&!isRaw){let parsed;try{parsed=JSON.parse(body);return responseTabs()+responseBodyTools()+`<div class="response-json-tree"><div class="json-tree-toolbar"><button data-json-expand-all>Expand all</button><button data-json-collapse-all>Collapse all</button></div><pre class="response-code json-tree-root" tabindex="0" role="textbox" aria-label="Response body" data-response-code data-no-translate>${responseJsonTree(parsed)}</pre></div>`}catch{}}let rendered=isRaw?body:format==='XML'?prettyXml(body):format==='Hex'?formatResponseHex(body):body;const content=isRaw?esc(rendered):highlightResponseCode(rendered,format);return responseTabs()+responseBodyTools()+`<pre class="response-code response-code-${format.toLowerCase()}" tabindex="0" role="textbox" aria-label="Response body" data-response-code>${content}</pre>`}
+function responseTimingPanel(){const total=Number(response.time_ms)||0,headers=Number(response.time_to_headers_ms)||0,download=Number(response.body_download_ms)||Math.max(0,total-headers);return `<div class="response-timing"><div><span>Time to response headers</span><strong>${headers} ms</strong></div><div><span>Body download</span><strong>${download} ms</strong></div><div><span>Total</span><strong>${total} ms</strong></div></div>`}
+function responseTabs(){const tabs=[['Pretty','Body'],['Cookies','Cookies'],['Headers','Headers'],['Timing','Timing']];return `<div class="response-tabs">${tabs.map(([value,label])=>`<button data-response-view="${value}" class="${['Pretty','Raw','Preview'].includes(responseView)?value==='Pretty'?'active':'':responseView===value?'active':''}">${label}</button>`).join('')}</div>`}
+function responseBodyTools(){const format=activeResponseFormat(),previewable=['HTML','Markdown'].includes(format),icon=format==='JSON'?'{}':format==='XML'||format==='HTML'?'‹›':format==='YAML'?'Y':format==='JavaScript'?'JS':format==='Markdown'?'M':format==='Hex'?'▦':'T';return `<div class="response-body-tools"><div class="response-format-split"><button class="response-format-parse ${responseView==='Pretty'?'active':''}" data-response-parse title="Parse as ${format}"><span class="response-format-icon">${icon}</span><span>${format}</span></button><label class="response-format-menu" title="Choose response format"><select aria-label="Choose response format" data-response-format>${['JSON','XML','HTML','YAML','JavaScript','Markdown','Text','Hex','Auto'].map(item=>`<option value="${item}" ${item===(responseBodyFormat==='Auto'?format:responseBodyFormat)?'selected':''}>${item==='Auto'?'Auto detect':item}</option>`).join('')}</select><svg aria-hidden="true" viewBox="0 0 12 12" fill="none"><path d="m3 4.5 3 3 3-3" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg></label></div><button data-response-preview ${previewable?'':'disabled'} class="${responseView==='Preview'?'active':''}">▷ Preview</button><button data-response-view="Raw" class="${responseView==='Raw'?'active':''}">Raw</button></div>`}
+function selectCodeContents(node,event){
+ if(!node||event.isComposing||!(event.metaKey||event.ctrlKey)||event.altKey||event.key.toLowerCase()!=='a')return;
+ event.preventDefault();event.stopPropagation();node.focus({preventScroll:true});
+ const selection=window.getSelection(),range=document.createRange();range.selectNodeContents(node);selection.removeAllRanges();selection.addRange(range);
+}
+function bindCodeSelection(){
+ document.querySelectorAll('[data-response-code],.snippet-source').forEach(node=>{
+  node.onmousedown=event=>{if(event.button===0)node.focus({preventScroll:true})};
+  node.onkeydown=event=>{
+   if(['Backspace','Delete'].includes(event.key)){event.preventDefault();event.stopPropagation();return}
+   selectCodeContents(node,event);
+  };
+ });
+ const panel=$('.code-snippet-panel');if(panel)panel.onkeydown=event=>selectCodeContents(panel.querySelector('.snippet-source'),event);
+}
 function builder(r){
  if(activeTab==='Docs')return `<div class="docs-editor"><label>Description</label><textarea id="description" placeholder="Add a description for this request">${esc(r.description||'')}</textarea></div>`;
   if(activeTab==='Params')return tableEditor('param',r.params||{},'Query parameters are added to the URL only when their checkbox is enabled.');
@@ -270,8 +456,126 @@ function builder(r){
   return `<div class="settings-grid">${[['followRedirects','Automatically follow redirects'],['verifySsl','Enable SSL certificate verification']].map(([key,label])=>`<label>${label}<input data-setting="${key}" type="checkbox" ${effectiveRequestSettings(r)[key]?'checked':''}/></label>`).join('')}<label>Request timeout (ms)<input id="requestTimeout" type="number" min="0" value="${effectiveRequestSettings(r).timeout}"/></label></div>`
 }
 function mapRows(data){return Array.isArray(data)?data:Object.entries(data||{}).map(([key,v])=>({key,value:typeof v==='object'?v.value:v,enabled:typeof v==='object'?v.enabled!==false:true,description:typeof v==='object'?v.description||'':''}))}
-function tableEditor(kind,data,note){const rows=mapRows(data);const bulk=bulkEditors.has(kind);return `<div class="key-table"><div class="table-toolbar"><span>${kind==='param'?'Query Params':kind==='header'?'Headers':'Body fields'}</span><button data-bulk="${kind}">${bulk?'Key-Value Edit':'Bulk Edit'}</button></div>${bulk?`<textarea class="bulk-editor" data-bulk-input="${kind}" aria-label="Bulk ${kind}">${esc(rows.map(r=>(r.enabled?'':'//')+r.key+':'+r.value).join('\n'))}</textarea>`:`<div class="key-head"><span></span><span>KEY</span><span>VALUE</span><span>DESCRIPTION</span></div>${[...rows,{key:'',value:'',enabled:false,description:''}].map((r,i)=>keyRow(kind,i,r.key,r.value,r.enabled,r.description)).join('')}<button class="text-button" data-add-row="${kind}">＋ Add ${kind==='header'?'header':kind==='param'?'parameter':'field'}</button>`}</div>`}
-function keyRow(kind,i,k,v,on=true,description=''){return `<div class="key-row"><input type="checkbox" ${on?'checked':''} data-${kind}-enabled="${i}"/><input value="${esc(k)}" ${kind==='header'?'autocomplete=\"off\"':'list=\"variableSuggestions\"'} placeholder="Key" data-${kind}-key="${i}"/><input value="${esc(v)}" list="variableSuggestions" placeholder="Value" data-${kind}-value="${i}"/><input placeholder="Description" value="${esc(description)}" data-${kind}-description="${i}"/><button data-delete-${kind}="${i}">×</button></div>`}
+function tableEditor(kind,data,note){const rows=mapRows(data);const bulk=bulkEditors.has(kind);return `<div class="key-table"><div class="table-toolbar"><span>${kind==='param'?'Query Params':kind==='header'?'Headers':'Body fields'}</span><div class="key-table-actions"><button data-enable-all="${kind}">Enable all</button><button data-disable-all="${kind}">Disable all</button><button data-bulk="${kind}">${bulk?'Key-Value Edit':'Bulk Edit'}</button></div></div>${bulk?`<textarea class="bulk-editor" data-bulk-input="${kind}" aria-label="Bulk ${kind}">${esc(rows.map(r=>(r.enabled?'':'//')+r.key+':'+r.value).join('\n'))}</textarea>`:`<div class="key-head"><span></span><span></span><span>KEY</span><span>VALUE</span><span>DESCRIPTION</span><span></span><span></span></div>${[...rows,{key:'',value:'',enabled:false,description:''}].map((r,i)=>keyRow(kind,i,r.key,r.value,r.enabled,r.description)).join('')}<button class="text-button" data-add-row="${kind}">＋ Add ${kind==='header'?'header':kind==='param'?'parameter':'field'}</button>`}</div>`}
+function dragHandle(kind){return `<span class="row-drag-handle" data-drag-handle="${kind}" title="Drag to reorder" aria-hidden="true"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="6" cy="4" r="1.3"/><circle cx="10" cy="4" r="1.3"/><circle cx="6" cy="8" r="1.3"/><circle cx="10" cy="8" r="1.3"/><circle cx="6" cy="12" r="1.3"/><circle cx="10" cy="12" r="1.3"/></svg></span>`}
+function keyRow(kind,i,k,v,on=true,description=''){return `<div class="key-row" data-row-kind="${kind}" data-populated="${!!([k,v,description].some(value=>String(value??'').trim()))}"><span class="row-handle-cell">${dragHandle(kind)}</span><label class="row-checkbox-cell"><input type="checkbox" ${on?'checked':''} data-${kind}-enabled="${i}"/></label><input value="${esc(k)}" ${kind==='header'?'autocomplete=\"off\"':'list=\"variableSuggestions\"'} placeholder="Key" data-${kind}-key="${i}"/><input value="${esc(v)}" list="variableSuggestions" placeholder="Value" data-${kind}-value="${i}"/><input placeholder="Description" value="${esc(description)}" data-${kind}-description="${i}"/><button data-copy-${kind}="${i}" title="Duplicate row" aria-label="Duplicate row">＋</button><button data-delete-${kind}="${i}" title="Delete row" aria-label="Delete row"><svg class="ui-icon row-delete-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 4h12M6 2h4M4 4l1 10h6l1-10M7 6v6m2-6v6" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div>`}
+function bindKeyRowNavigation(){
+ document.querySelectorAll('.key-row :is(input,button)').forEach(control=>control.onkeydown=event=>{
+  if(!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Enter'].includes(event.key))return;
+  const row=control.closest('.key-row'),table=row?.parentElement,rows=[...table.querySelectorAll('.key-row')],index=rows.indexOf(row),kind=['param','header','bodyfield'].find(name=>row.querySelector(`[data-${name}-key]`));if(!kind)return;
+  const columns=['enabled','key','value','description'],column=columns.findIndex(name=>row.querySelector(`[data-${kind}-${name}]`)===control);
+  const textInput=control.matches('input:not([type=checkbox])'),atStart=!textInput||control.selectionStart===0,atEnd=!textInput||control.selectionEnd===control.value.length;
+  if((event.key==='ArrowUp'&&atStart)||(event.key==='ArrowDown'&&atEnd)){const target=rows[index+(event.key==='ArrowDown'?1:-1)]?.querySelector(`[data-${kind}-${columns[column]}]`);if(target){event.preventDefault();target.focus()}return}
+  if(event.key==='ArrowLeft'&&atStart&&column>0){event.preventDefault();row.querySelector(`[data-${kind}-${columns[column-1]}]`)?.focus();return}
+  if(event.key==='ArrowRight'&&atEnd&&column>=0&&column<3){event.preventDefault();row.querySelector(`[data-${kind}-${columns[column+1]}]`)?.focus();return}
+  if(event.key==='Enter'&&column>0){event.preventDefault();(rows[index+1]?.querySelector(`[data-${kind}-${columns[column]}]`)||table.querySelector(`[data-add-row="${kind}"]`))?.focus()}
+ });
+}
+function finishKeyRowDrag(){
+ const drag=keyRowDrag;
+ if(!drag)return;
+ keyRowDrag=null;
+ if(drag.frame!==null)cancelAnimationFrame(drag.frame);
+ drag.row.classList.remove('is-dragging');
+ drag.target?.row.classList.remove('key-drop-before','key-drop-after');
+ drag.preview?.remove();
+ document.body.classList.remove('key-row-dragging');
+}
+function updateKeyRowDrag(drag){
+ drag.target?.row.classList.remove('key-drop-before','key-drop-after');
+ drag.target=null;
+ drag.preview.style.left=`${drag.x+12}px`;
+ drag.preview.style.top=`${drag.y+12}px`;
+ const bounds=drag.scroller.getBoundingClientRect();
+ if(drag.y<bounds.top||drag.y>bounds.bottom)return;
+ for(const row of drag.table.querySelectorAll('.key-row[data-populated="true"]')){
+  const rect=row.getBoundingClientRect();
+  if(drag.y<rect.top||drag.y>=rect.bottom)continue;
+  const after=drag.y>=rect.top+rect.height/2;
+  drag.target={row,after};
+  row.classList.add(after?'key-drop-after':'key-drop-before');
+  break;
+ }
+}
+function scrollKeyRowDrag(drag){
+ drag.frame=null;
+ if(!drag.row.isConnected){finishKeyRowDrag();return}
+ const bounds=drag.scroller.getBoundingClientRect(),edge=28;
+ if(drag.y<bounds.top||drag.y>bounds.bottom)return;
+ const distance=drag.y<bounds.top+edge?drag.y-bounds.top-edge:Math.max(0,drag.y-bounds.bottom+edge);
+ const previous=drag.scroller.scrollTop;
+ drag.scroller.scrollTop+=Math.round(distance/3);
+ if(drag.scroller.scrollTop!==previous){
+  updateKeyRowDrag(drag);
+  drag.frame=requestAnimationFrame(()=>scrollKeyRowDrag(drag));
+ }
+}
+document.addEventListener('pointerdown',event=>{
+ const handle=event.target.closest?.('[data-drag-handle]');
+ const row=handle?.closest('.key-row[data-populated="true"]');
+ if(!row||event.button!==0||event.isPrimary===false||!requestEditAllowed())return;
+ finishKeyRowDrag();
+ event.preventDefault();event.stopPropagation();
+ closeHeaderSuggest();closeVariableSuggest();
+ keyRowDrag={row,kind:handle.dataset.dragHandle,pointerId:event.pointerId,requestId:selectedTab,table:row.closest('.key-table'),scroller:row.closest('.builder-body'),startY:event.clientY,frame:null};
+});
+document.addEventListener('pointermove',event=>{
+ const drag=keyRowDrag;
+ if(!drag||drag.pointerId!==event.pointerId)return;
+ if(!drag.row.isConnected){finishKeyRowDrag();return}
+ if(!drag.preview){
+  if(Math.abs(event.clientY-drag.startY)<5)return;
+  drag.preview=document.createElement('div');
+  drag.preview.className='tree-drag-preview';
+  drag.preview.setAttribute('data-no-translate','');
+  drag.preview.textContent=drag.row.querySelector(`[data-${drag.kind}-key]`).value;
+  document.body.append(drag.preview);
+  drag.row.classList.add('is-dragging');
+  document.body.classList.add('key-row-dragging');
+ }
+ drag.x=event.clientX;drag.y=event.clientY;
+ updateKeyRowDrag(drag);
+ if(drag.frame===null&&typeof requestAnimationFrame==='function')drag.frame=requestAnimationFrame(()=>scrollKeyRowDrag(drag));
+});
+document.addEventListener('pointerup',event=>{
+ const drag=keyRowDrag;
+ if(!drag||drag.pointerId!==event.pointerId)return;
+ if(drag.preview&&drag.row.isConnected){drag.x=event.clientX;drag.y=event.clientY;updateKeyRowDrag(drag)}
+ finishKeyRowDrag();
+ if(!drag.target||!drag.preview||drag.requestId!==selectedTab||!requestEditAllowed())return;
+ const rows=[...drag.table.querySelectorAll('.key-row[data-populated="true"]')];
+ const from=rows.indexOf(drag.row),anchor=rows.indexOf(drag.target.row);
+ if(from<0||anchor<0)return;
+ const to=anchor+Number(drag.target.after)-Number(from<anchor+Number(drag.target.after));
+ if(from===to)return;
+ const key=drag.kind==='param'?'params':drag.kind==='header'?'headers':'bodyFields';
+ sync({deferSave:true});
+ if(!drag.row.isConnected)return;
+ const request=reqs().find(item=>item.id===drag.requestId);if(!request)return;
+ const items=[...mapRows(request[key])];
+ if(items.length!==rows.length)return;
+ const before=editorSnapshot();
+ beginRequestEdit(drag.row.querySelector(`[data-${drag.kind}-key]`),'reorderRows',true);
+ const [moved]=items.splice(from,1);
+ items.splice(to,0,moved);
+ request[key]=items;
+ if(key==='params')updateQuery(request);
+ commitRequestEdit();
+ const history=requestEditHistories.get(request.id);if(history?.undo.length){history.undo.at(-1).label=`Reorder ${drag.kind==='param'?'parameter':drag.kind==='header'?'header':'body field'}`;pushUndoMenuLabels()}
+ persist();
+ const scroll=drag.scroller.scrollTop;
+ render();
+ $('.builder-body').scrollTop=scroll;
+});
+for(const type of ['pointercancel','lostpointercapture'])document.addEventListener(type,event=>{
+ if(keyRowDrag?.pointerId===event.pointerId)finishKeyRowDrag();
+});
+document.addEventListener('keydown',event=>{
+ if(event.key!=='Escape'||!keyRowDrag)return;
+ finishKeyRowDrag();
+ event.preventDefault();event.stopImmediatePropagation();
+},true);
+window.addEventListener('blur',finishKeyRowDrag);
 function paramsFromUrl(r,{preserveDisabled=false,clearMissing=false}={}){try{const query=r.url.split('?')[1]?.split('#')[0];if(query===undefined&&!clearMissing)return;const previous=mapRows(r.params),parsed=Array.from(new URLSearchParams(query||''),([key,value])=>({key,value,enabled:true})),used=new Set();r.params=parsed.map(row=>{let index=previous.findIndex((old,i)=>!used.has(i)&&old.enabled!==false&&old.key===row.key&&String(old.value)===row.value);if(index<0)index=previous.findIndex((old,i)=>!used.has(i)&&old.enabled!==false&&old.key===row.key);if(index>=0)used.add(index);return {...(previous[index]||{}),...row,description:previous[index]?.description||''}});if(preserveDisabled)r.params.push(...previous.filter(row=>row.enabled===false))}catch{}}
 function parseBulkRows(text,previous){const used=new Set();return text.split('\n').filter(line=>line.trim()).map(line=>{const enabled=!line.startsWith('//');if(!enabled)line=line.slice(2);const split=line.indexOf(':'),key=split<0?line:line.slice(0,split),value=split<0?'':line.slice(split+1);let index=previous.findIndex((old,i)=>!used.has(i)&&old.key===key&&String(old.value??'')===value);if(index<0)index=previous.findIndex((old,i)=>!used.has(i)&&old.key===key);if(index>=0)used.add(index);return {...(previous[index]||{}),key,value,enabled,description:previous[index]?.description||''}})}
 function updateQuery(r){const query=new URLSearchParams(mapRows(r.params).filter(x=>x.enabled&&x.key).map(x=>[x.key,x.value])).toString();const [beforeHash,hash]=r.url.split('#');r.url=beforeHash.split('?')[0]+(query?'?'+query:'')+(hash?'#'+hash:'')}
@@ -303,8 +607,91 @@ function envDialog(){
  return `<div class="modal-backdrop env-backdrop"><div class="env-modal" data-environment-id="${esc(e.id)}" role="dialog" aria-modal="true" aria-label="Environments" aria-busy="${envSaving}"><header><strong>Environments</strong><button id="closeEnv" aria-label="Close environments">${icon('close')}</button></header><div class="env-list">${entries.map(x=>`<button data-pick-env="${esc(x.id)}" class="${x.id===e.id?'selected':''}" aria-pressed="${x.id===e.id}">${icon('environments')}<span>${esc(x.name||'Untitled environment')}</span></button>`).join('')}<button id="newEnv">${icon('add')}<span>New environment</span></button></div><div class="env-editor"><label>Name <input id="envName" value="${esc(e.name)}" autocomplete="off"/></label><div class="env-head"><span>VARIABLE</span><span>INITIAL VALUE</span><span>CURRENT VALUE</span><span></span></div><div class="env-rows">${e._editorRows.map((row,i)=>`<div class="env-row"><input value="${esc(row.key)}" placeholder="variable" aria-label="Variable ${i+1}" data-env-key="${i}"/><input value="${esc(row.value)}" placeholder="value" aria-label="Initial value ${i+1}" data-env-value="${i}"/><input value="${esc(row.current)}" placeholder="current value" aria-label="Current value ${i+1}" data-env-current="${i}"/><button data-remove-env-row="${i}" title="Remove variable" aria-label="Remove variable ${i+1}">${icon('close')}</button></div>`).join('')}</div><button class="text-button" id="addEnvVar">${icon('add')} Add variable</button><p class="save-error" id="envError" role="alert">${esc(envError)}</p><footer>${envDeletePrompt?'<span class="env-delete-label">Delete this environment?</span><button id="cancelEnvDelete">Cancel</button><button id="confirmEnvDelete" class="env-danger">Delete</button>':`<button id="deleteEnv" ${state.environments.some(x=>x.id===e.id)?'':'disabled'}>Delete</button><span></span><button id="cancelEnv">Cancel</button><button class="env-save" id="saveEnv">${envSession.size>1?'Save all':'Save'}</button>`}</footer></div></div></div>`;
 }
 
+// Keep editing transactions outside rendered input nodes so WebKit rerenders and
+// scripted completions do not erase undo. URL and query rows form one transaction.
+function requestEditField(node){
+ if(!node?.matches?.('input,textarea')||node.readOnly||node.disabled||!node.closest('#requestCanvas')||isMockTab())return null;
+ if(node.id==='url')return {group:'query',selector:'#url'};
+ for(const kind of ['param','header','bodyfield']){
+  if(node.hasAttribute(`data-bulk-input`)&&node.dataset.bulkInput===kind)return {group:kind==='param'?'query':kind==='header'?'headers':'bodyFields',selector:`[data-bulk-input="${kind}"]`};
+  for(const field of ['key','value','description','enabled']){const attr=`data-${kind}-${field}`;if(node.hasAttribute(attr))return {group:kind==='param'?'query':kind==='header'?'headers':'bodyFields',selector:`[${attr}="${node.getAttribute(attr)}"]`}}
+ }
+ return null;
+}
+function requestEditSnapshot(request,group){return cloneRequest(group==='query'?{url:request.url,params:mapRows(request.params)}:{[group]:mapRows(request[group])})}
+function requestEditSelection(node){return {start:node.selectionStart,end:node.selectionEnd,direction:node.selectionDirection}}
+function beginRequestEdit(node,inputType='insertReplacementText',force=false){
+ if(applyingRequestEdit)return;
+ const field=requestEditField(node),request=reqs().find(r=>r.id===selectedTab);if(!field||!request)return;
+ if(pendingRequestEdit){
+  if(!force&&pendingRequestEdit.node===node){pendingRequestEdit.inputType=inputType;return}
+  commitRequestEdit();
+ }
+ pendingRequestEdit={id:request.id,...field,node,inputType,before:requestEditSnapshot(request,field.group),beforeSelection:requestEditSelection(node),builder:activeTab,composing:false,force};
+}
+function commitRequestEdit(){
+ const edit=pendingRequestEdit;if(!edit||applyingRequestEdit||edit.composing)return;
+ const request=reqs().find(r=>r.id===edit.id);pendingRequestEdit=null;if(!request)return;
+ const after=requestEditSnapshot(request,edit.group);if(JSON.stringify(edit.before)===JSON.stringify(after))return;
+ const history=requestEditHistories.get(edit.id)||{undo:[],redo:[]};requestEditHistories.set(edit.id,history);
+ const entry={...edit,after,afterSelection:requestEditSelection(edit.node),at:Date.now()};delete entry.node;
+ const rowKind=edit.group==='query'?'parameter':edit.group==='headers'?'header':'body field';
+ entry.label=edit.inputType==='toggleRows'?`Toggle ${rowKind}`:edit.inputType==='duplicateRow'?`Duplicate ${rowKind}`:edit.inputType==='reorderRows'?`Reorder ${rowKind}`:edit.inputType==='deleteRow'?`Delete ${rowKind}`:edit.group==='query'?'Edit request URL or parameters':edit.group==='headers'?'Edit request headers':'Edit request body fields';
+ const previous=history.undo.at(-1),typing=['insertText','deleteContentBackward','deleteContentForward'].includes(entry.inputType);
+ if(!entry.force&&typing&&previous&&!history.redo.length&&!previous.force&&previous.inputType===entry.inputType&&previous.selector===entry.selector&&previous.builder===entry.builder&&entry.at-previous.at<700&&JSON.stringify(previous.after)===JSON.stringify(entry.before)&&previous.afterSelection.start===entry.beforeSelection.start&&previous.afterSelection.end===entry.beforeSelection.end){previous.after=entry.after;previous.afterSelection=entry.afterSelection;previous.at=entry.at}
+ else history.undo.push(entry);
+ history.redo=[];const limit=appSettings.data?.undoHistoryLimit||100;if(history.undo.length>limit)history.undo.splice(0,history.undo.length-limit);pushUndoMenuLabels();
+}
+function restoreRequestEdit(redo,node){
+ const request=reqs().find(r=>r.id===selectedTab);if(!request||node&&!requestEditField(node))return;
+ sync({deferSave:true});commitRequestEdit();
+ const history=requestEditHistories.get(request.id),from=redo?history?.redo:history?.undo;if(!from?.length)return;
+ const entry=from.at(-1),expected=redo?entry.before:entry.after;
+ // A discarded/imported request must never replay stale values from its old editor.
+ if(JSON.stringify(requestEditSnapshot(request,entry.group))!==JSON.stringify(expected)){history.undo=[];history.redo=[];return}
+ from.pop();(redo?history.undo:history.redo).push(entry);applyingRequestEdit=true;
+ try{
+  Object.assign(request,cloneRequest(redo?entry.after:entry.before));activeTab=entry.builder;closeHeaderSuggest();closeVariableSuggest();render();
+  const field=$(entry.selector)||$('#url'),selection=redo?entry.afterSelection:entry.beforeSelection;
+  if(node){field?.focus({preventScroll:true});if(field&&selection.start!=null)field.setSelectionRange(selection.start,selection.end,selection.direction||'none')}closeHeaderSuggest();closeVariableSuggest();
+  persist({defer:true});refreshDirtyTabs();
+  toast(`${redo?'Redid':'Undid'}: ${entry.label}`);
+ }finally{applyingRequestEdit=false;pendingRequestEdit=null}
+}
+function requestEditAllowed(){return !workspaceBusy&&!gitBusy&&!showEnv&&!showImport&&!showSave&&!entityDialog&&!closePromptTarget&&!workspaceDialog&&!workspaceMenuOpen&&!gitReview&&!settingsPanel?.isOpen()}
+document.addEventListener('keydown',event=>{
+ if(!requestEditAllowed()||event.isComposing||event.keyCode===229||event.altKey||!(event.metaKey||event.ctrlKey)||event.key.toLowerCase()!=='z')return;
+ const target=event.target,field=requestEditField(target);
+ if(field&&target.type!=='checkbox'){event.preventDefault();event.stopImmediatePropagation();restoreRequestEdit(event.shiftKey,target);return}
+ const unrelatedEditor=target.closest?.('input:not([type=checkbox]),textarea,select,[contenteditable=true],[role=textbox]');
+ if(unrelatedEditor&&!field)return;
+ if(target!==document.body&&target!==document.documentElement&&!$('#app')?.contains(target))return;
+ event.preventDefault();event.stopImmediatePropagation();
+ if(workspaceUndo[event.shiftKey?'redo':'undo'].length)restoreEditorSnapshot(event.shiftKey);
+ else restoreRequestEdit(event.shiftKey,field?target:null);
+},true);
+for(const eventName of ['click','input','change','submit'])document.addEventListener(eventName,event=>{
+ if(workspaceUndo.restoring||!event.target.closest?.('#app'))return;
+ const before=editorSnapshot();
+ if(eventName==='click'){setTimeout(()=>recordEditorChange(before),0);return}
+ editorEventSnapshots.set(event,before);
+},true);
+for(const eventName of ['click','input','change','submit'])document.addEventListener(eventName,event=>{
+ const before=editorEventSnapshots.get(event);if(!before)return;
+ editorEventSnapshots.delete(event);recordEditorChange(before);
+});
+document.addEventListener('beforeinput',event=>{
+ if(!requestEditAllowed()||!requestEditField(event.target)||applyingRequestEdit)return;
+ if(['historyUndo','historyRedo'].includes(event.inputType)){event.preventDefault();event.stopImmediatePropagation();restoreRequestEdit(event.inputType==='historyRedo',event.target);return}
+ beginRequestEdit(event.target,event.inputType);if(pendingRequestEdit&&event.isComposing)pendingRequestEdit.composing=true;
+},true);
+document.addEventListener('input',event=>{if(!requestEditAllowed()||applyingRequestEdit||!requestEditField(event.target))return;beginRequestEdit(event.target,event.inputType||'insertReplacementText');if(pendingRequestEdit&&event.isComposing)pendingRequestEdit.composing=true},true);
+document.addEventListener('change',event=>{if(requestEditAllowed()&&requestEditField(event.target))beginRequestEdit(event.target,'change')},true);
+document.addEventListener('compositionstart',event=>{if(!requestEditAllowed())return;beginRequestEdit(event.target,'insertCompositionText',true);if(pendingRequestEdit)pendingRequestEdit.composing=true},true);
+document.addEventListener('compositionend',event=>{if(pendingRequestEdit?.node!==event.target)return;pendingRequestEdit.composing=false;sync({deferSave:true});commitRequestEdit()},true);
+
 function activeEnv(){return state.environments.find(e=>e.id===state.activeEnvironmentId)}
-function collectionName(r){return state.collections.find(c=>c.items.some(x=>x.id===r.id))?.name||'History'}
+function collectionName(r){return state.collections.find(c=>c.items.some(x=>x.id===r.id))?.name||'Unsaved request'}
 function sync({urlInput=false,commitQuery=false,deferSave=false}={}){
  if(serviceTabInfo(selectedTab)){collectService();return}
  if(selectedTab===mockCreateTabId){collectMockDraft();return}
@@ -326,13 +713,14 @@ function sync({urlInput=false,commitQuery=false,deferSave=false}={}){
   const target=kind==='param'?'params':kind==='header'?'headers':'bodyFields',previous=mapRows(r[target]);
   const out=bulk?parseBulkRows(bulk.value,previous):Array.from(fields,(el,i)=>({...previous[i],key:el.value,value:editor.querySelector(`[data-${kind}-value="${i}"]`)?.value||'',enabled:editor.querySelector(`[data-${kind}-enabled="${i}"]`)?.checked??false,description:editor.querySelector(`[data-${kind}-description="${i}"]`)?.value||''})).filter(x=>x.key.trim()||x.value.trim()||x.description.trim());
   r[target]=out;
-  if(kind==='param'){updateQuery(r);if($('#url')){$('#url').value=r.url;$('#url').dispatchEvent(new Event('scroll'))}}
+  if(kind==='param'){updateQuery(r);if($('#url')&&$('#url').value!==r.url){$('#url').value=r.url;$('#url').dispatchEvent(new Event('scroll'))}}
  }
+ commitRequestEdit();
  if(urlChanged&&activeTab==='Params'){const table=$('.builder-body');if(table){table.innerHTML=builder(r);bind()}}
  persist({defer:deferSave});
 }
 
-function openRequest(id){treeMenu=null;const owner=state.collections.find(c=>c.items.some(r=>r.id===id));if(owner)treeSelection={kind:'request',collectionId:owner.id,id};try{sync()}catch(e){toast(e.message);return}if(!openTabs.includes(id))openTabs.push(id);selectedTab=id;response=tabResponses[id]||null;persist();render()}
+function openRequest(id){treeMenu=null;const owner=state.collections.find(c=>c.items.some(r=>r.id===id));treeSelection=owner?{kind:'request',collectionId:owner.id,id}:null;try{sync()}catch(e){toast(e.message);return}if(!openTabs.includes(id))openTabs.push(id);selectedTab=id;response=tabResponses[id]||null;persist();render()}
 function refreshRequestNameLabels(id=selectedTab){
  const request=reqs().find(r=>r.id===id);if(!request)return;
  document.querySelectorAll('[data-select-tab]').forEach(tab=>{if(tab.dataset.selectTab!==id)return;tab.title=request.name;const title=tab.querySelector('.tab-title');if(title)title.textContent=request.name;tab.querySelector('[data-close-tab]')?.setAttribute('aria-label',`Close ${request.name}`)});
@@ -366,15 +754,17 @@ function bind(){
  $('#authType')&&($('#authType').onchange=()=>{sync();render()});
  $('#envSelect').onchange=e=>{sync();state.activeEnvironmentId=e.target.value;persist();render()};
  document.querySelectorAll('[data-response-view]').forEach(b=>b.onclick=()=>{sync();responseView=b.dataset.responseView;render()});
- document.querySelectorAll('[data-response-code]').forEach(node=>node.addEventListener('keydown',event=>{
-  if(!(event.metaKey||event.ctrlKey)||event.key.toLowerCase()!=='a')return;
-  event.preventDefault();event.stopPropagation();
-  const selection=window.getSelection(),range=document.createRange();range.selectNodeContents(node);selection.removeAllRanges();selection.addRange(range);
- }));
- $('#saveResponse')&&($('#saveResponse').onclick=async()=>{if(!response)return;const savedResponse=response,button=$('#saveResponse');if(button.disabled)return;button.disabled=true;try{const contentType=Object.entries(savedResponse.headers||{}).find(([key])=>key.toLowerCase()==='content-type')?.[1]||'';const path=await invoke('export_response',{body:typeof savedResponse.body==='string'?savedResponse.body:JSON.stringify(savedResponse.body,null,2),contentType});if(path)toast(path)}catch(e){toast(String(e))}finally{button.disabled=false}});
+ $('[data-response-format]')?.addEventListener('change',event=>{responseBodyFormat=event.target.value;responseJsonCollapsed.clear();render()});
+ $('[data-response-parse]')?.addEventListener('click',()=>{responseView='Pretty';render()});
+ $('[data-response-preview]')?.addEventListener('click',()=>{if(['HTML','Markdown'].includes(activeResponseFormat())){responseView=responseView==='Preview'?'Pretty':'Preview';render()}});
+ document.querySelectorAll('[data-json-toggle]').forEach(b=>b.onclick=()=>{const path=b.dataset.jsonToggle;responseJsonCollapsed.has(path)?responseJsonCollapsed.delete(path):responseJsonCollapsed.add(path);render()});
+ document.querySelector('[data-json-expand-all]')?.addEventListener('click',()=>{responseJsonCollapsed.clear();render()});
+ document.querySelector('[data-json-collapse-all]')?.addEventListener('click',()=>{const visit=(value,path)=>{if(value&&typeof value==='object'){responseJsonCollapsed.add(path);for(const [key,item] of Array.isArray(value)?value.map((item,index)=>[String(index),item]):Object.entries(value))visit(item,`${path}.${key}`)}};let value;try{value=JSON.parse(responseBodyText())}catch{return}visit(value,'$');render()});
+ $('#responseTiming')&&($('#responseTiming').onclick=()=>{responseView='Timing';render()});
+ bindCodeSelection();
+ bindSendOptions();
 
  $('#sidebarFilter').oninput=e=>{sidebarFilter=e.target.value;sync();render();$('#sidebarFilter').focus();$('#sidebarFilter').setSelectionRange(sidebarFilter.length,sidebarFilter.length)};
- document.querySelectorAll('[data-toggle-collection]').forEach(b=>b.onclick=()=>{sync();const id=b.dataset.toggleCollection;treeSelection={kind:'collection',id,collectionId:id};collapsedCollections.has(id)?collapsedCollections.delete(id):collapsedCollections.add(id);render()});
  document.querySelectorAll('[data-section]').forEach(b=>b.onclick=()=>{const id=b.dataset.section;expandedSections.has(id)?expandedSections.delete(id):expandedSections.add(id);sync();render()});
  document.querySelectorAll('[data-edit-env]').forEach(b=>b.onclick=()=>openEnvironmentEditor(b.dataset.editEnv));
  $('#rawFormat')&&($('#rawFormat').onchange=e=>{sync();current().rawFormat=e.target.value;persist();render()});
@@ -382,48 +772,54 @@ function bind(){
  $('#binaryFile')&&($('#binaryFile').onchange=async e=>{const file=e.target.files[0],id=selectedTab;if(!file)return;const token={};binaryLoads.set(id,token);try{const bytes=new Uint8Array(await file.arrayBuffer()),target=reqs().find(r=>r.id===id);if(!target||binaryLoads.get(id)!==token)return;target.binaryBytes=Array.from(bytes);target.binaryName=file.name;persist();if(selectedTab===id){sync();render()}}catch(error){toast('Unable to read file: '+String(error?.message||error))}finally{if(binaryLoads.get(id)===token)binaryLoads.delete(id)}});
  document.querySelectorAll('[data-view]').forEach(x=>x.onclick=()=>{sync();if(view==='services'){try{collectMock()}catch(e){toast(e.message);return}}view=x.dataset.view;servicesMenuOpen=false;persist();render()});
  bindWorkPanels();bindServices();
- document.querySelectorAll('[data-open-request]').forEach(x=>x.onclick=()=>openRequest(x.dataset.openRequest));
- document.querySelectorAll('[data-history]').forEach(x=>x.onclick=()=>{const h=state.history.find(a=>a.id===x.dataset.history);if(h){const clone=JSON.parse(JSON.stringify(h));clone.id='history-'+Date.now();delete clone.at;if(!state.collections.length)state.collections.push({id:uniqueId('c'),name:'My Collection',items:[],folders:[]});clone.folderId=null;state.collections[0].items.push(clone);markRequestUnsaved(clone);openRequest(clone.id)}});
+ document.querySelectorAll('[data-history]').forEach(x=>x.onclick=()=>{const h=state.history.find(a=>a.id===x.dataset.history);if(h){const request=cloneRequest(h);request.id=uniqueId('history-');delete request.at;addRequestDraft(request);openRequest(request.id)}});
  document.querySelectorAll('[data-select-tab]').forEach(x=>x.onclick=e=>{if(!e.target.closest('[data-close-tab]'))selectWorkspaceTab(x.dataset.selectTab)});
  document.querySelectorAll('[data-close-tab]').forEach(x=>x.onclick=e=>{e.stopPropagation();closeWorkspaceTab(x.dataset.closeTab)});
  document.querySelectorAll('[data-builder]').forEach(x=>x.onclick=()=>{sync();activeTab=x.dataset.builder;render()});
  document.querySelectorAll('[name=bodyType]').forEach(x=>x.onchange=()=>{sync();current().bodyType=x.value;persist();render()});
+ document.querySelectorAll('[data-show-timing]').forEach(button=>button.onclick=()=>{responseView='Timing';render()});
  $('#send')&&($('#send').onclick=()=>requestPending.has(selectedTab)?cancelSend():send()); $('#save')&&($('#save').onclick=openSave); $('#addRequest').onclick=()=>view==='services'?openMockCreate():newRequest();$('#newTab').onclick=()=>newRequest();
  $('#addCollection')&&($('#addCollection').onclick=()=>openEntityDialog('create','collection'));
  $('#openEnv')&&($('#openEnv').onclick=()=>openEnvironmentEditor(null,{create:true}));$('#envButton').onclick=()=>openEnvironmentEditor();
  $('#clearHistory')&&($('#clearHistory').onclick=()=>{state.history=[];persist();render()});
 
  document.querySelectorAll('[data-bulk]').forEach(b=>b.onclick=()=>{sync();const kind=b.dataset.bulk;bulkEditors.has(kind)?bulkEditors.delete(kind):bulkEditors.add(kind);render()});
+ document.querySelectorAll('[data-enable-all],[data-disable-all]').forEach(button=>button.onclick=()=>{const kind=button.dataset.enableAll||button.dataset.disableAll,target=kind==='param'?'params':kind==='header'?'headers':'bodyFields';sync();const request=current(),node=$(`[data-${kind}-key="0"]`);if(!node)return;beginRequestEdit(node,'toggleRows',true);request[target]=mapRows(request[target]).map(row=>({...row,enabled:button.hasAttribute('data-enable-all')}));if(kind==='param')updateQuery(request);commitRequestEdit();persist();render()});
+ document.querySelectorAll('[data-copy-param],[data-copy-header],[data-copy-bodyfield]').forEach(button=>button.onclick=()=>{const kind=button.hasAttribute('data-copy-param')?'param':button.hasAttribute('data-copy-header')?'header':'bodyfield',target=kind==='param'?'params':kind==='header'?'headers':'bodyFields',index=+(button.dataset[`copy${kind[0].toUpperCase()+kind.slice(1)}`]),request=current();sync();const node=$(`[data-${kind}-key="${index}"]`);if(!node)return;beginRequestEdit(node,'duplicateRow',true);const rows=mapRows(request[target]),copy=cloneRequest(rows[index]);if(!copy)return;copy.key=copy.key?`${copy.key} copy`:'';rows.splice(index+1,0,copy);request[target]=rows;if(kind==='param')updateQuery(request);commitRequestEdit();persist();render();$(`[data-${kind}-key="${index+1}"]`)?.focus()});
  document.querySelectorAll('[data-add-row]').forEach(b=>b.onclick=()=>{const kind=b.dataset.addRow;const rows=document.querySelectorAll('.key-row');const last=rows[rows.length-1];last?.querySelector(`[data-${kind}-key]`)?.focus()});
- document.querySelectorAll('[data-delete-param],[data-delete-header],[data-delete-bodyfield]').forEach(b=>b.onclick=()=>{const attr=Object.keys(b.dataset)[0],kind=attr.replace('delete','').toLowerCase(),target=kind==='param'?'params':kind==='header'?'headers':'bodyFields';sync();const r=current();r[target]=mapRows(r[target]);r[target].splice(+b.dataset[attr],1);if(kind==='param')updateQuery(r);persist();render()});
+ document.querySelectorAll('[data-delete-param],[data-delete-header],[data-delete-bodyfield]').forEach(b=>b.onclick=()=>{const attr=Object.keys(b.dataset)[0],kind=attr.replace('delete','').toLowerCase(),target=kind==='param'?'params':kind==='header'?'headers':'bodyFields';sync();beginRequestEdit($(`[data-${kind}-key="${b.dataset[attr]}"]`),'deleteRow',true);const r=current();r[target]=mapRows(r[target]);r[target].splice(+b.dataset[attr],1);if(kind==='param')updateQuery(r);commitRequestEdit();persist();render()});
  document.querySelectorAll('[data-param-key],[data-header-key],[data-bodyfield-key]').forEach(input=>input.oninput=()=>{const row=input.closest('.key-row');if(input.value)row.querySelector('input[type=checkbox]').checked=true;const table=row.parentElement;if(row===table.querySelector('.key-row:last-of-type')){const kind=input.hasAttribute('data-param-key')?'param':input.hasAttribute('data-header-key')?'header':'bodyfield';const last=Array.from(table.querySelectorAll('.key-row')).at(-1);if(last===row&&input.value){sync({deferSave:true});const index=table.querySelectorAll('.key-row').length;row.insertAdjacentHTML('afterend',keyRow(kind,index,'','',false));bind()}}});
+ bindKeyRowNavigation();
  $('#url')&&($('#url').onpaste=e=>{const text=e.clipboardData?.getData('text/plain')||'';if(!/^\s*curl(?:\.exe)?(?:\s|$)/i.test(text))return;e.preventDefault();try{const parsed=parseCurl(text);sync();applyCurl(parsed,false)}catch(error){toast('Import failed: '+error.message)}});
  $('#url')&&($('#url').onchange=()=>{sync({urlInput:true});render()});
  bindEnv();bindHighlights();bindHeaderSuggestions();bindLayout();bindRequestTabs();bindRequestName();
- const editor=$('.canvas');if(editor&&!isMockTab())for(const event of ['input','change'])editor['on'+event]=e=>{if(!e.target.matches('input,textarea,select'))return;sync({urlInput:e.type==='change',deferSave:true});refreshDirtyTabs()};
+ const editor=$('.canvas');if(editor&&!isMockTab())for(const event of ['input','change'])editor['on'+event]=e=>{if(!e.target.matches('input,textarea,select'))return;sync({urlInput:e.type==='change',deferSave:true});const row=e.target.closest('.key-row');if(row)row.dataset.populated=String([...row.querySelectorAll('input:not([type=checkbox])')].some(input=>input.value.trim()));refreshDirtyTabs()};
 }
 function cancelSaveDialog(){if(saveInProgress)return;showSave=false;saveTarget=null;saveCloseTarget=null;saveRequestId=null;saveError='';render()}
 function beginSaveRequest(id,closeAfter=false){const r=reqs().find(r=>r.id===id);if(!r)return;closePromptTarget=null;saveCloseTarget=closeAfter?id:null;saveRequestId=id;saveTarget=saveTargetFor(r);saveNameDraft=r.name;saveError='';showSave=true;saveCollectionFilter='';render();$('#saveRequestName')?.focus()}
 function bindUnsavedClose(){if(!closePromptTarget)return;const id=closePromptTarget;const close=()=>{closePromptTarget=null;render()};$('#closeUnsaved').onclick=close;$('#cancelUnsaved').onclick=close;$('#alwaysDiscardUnsaved').onchange=e=>{alwaysDiscardUnsaved=e.target.checked;try{localStorage.setItem('localpostman-always-discard-unsaved',String(alwaysDiscardUnsaved))}catch{}};$('#discardUnsaved').onclick=()=>discardRequestAndClose(id);$('#saveUnsaved').onclick=()=>beginSaveRequest(id,true);$('#saveUnsaved').focus()}
 function openSave(){sync();const r=reqs().find(r=>r.id===selectedTab);if(r)beginSaveRequest(r.id)}
 function saveDialog(){const selected=saveTarget,c=state.collections.find(c=>c.id===selected?.collectionId),folder=c?.folders.find(f=>f.id===selected?.folderId);const collections=state.collections.filter(c=>!saveCollectionFilter||c.name.toLowerCase().includes(saveCollectionFilter.toLowerCase())||c.folders.some(f=>f.name.toLowerCase().includes(saveCollectionFilter.toLowerCase())));return `<div class="modal-backdrop"><div class="save-modal" role="dialog" aria-label="Save request" aria-modal="true"><header><strong>SAVE REQUEST</strong><button id="closeSave">×</button></header><div class="save-form"><label>Request name<input id="saveRequestName" value="${esc(saveNameDraft)}"/></label><div class="save-to"><span>Save to</span><strong>${c?esc(c.name+(folder?' / '+folder.name:'')):'Select a collection'}</strong></div><label class="save-search">${icon('filter')}<input id="saveCollectionFilter" placeholder="Search for collection or folder" value="${esc(saveCollectionFilter)}"/></label><div id="saveError" class="save-error" role="alert">${esc(saveError)}</div><div class="save-tree">${collections.map(c=>`<div class="save-collection ${selected?.collectionId===c.id&&!selected.folderId?'selected':''}" data-save-collection="${esc(c.id)}">${icon('folder')}<span>${esc(c.name)}</span></div>${(c.folders||[]).map(f=>`<div class="save-folder ${selected?.collectionId===c.id&&selected.folderId===f.id?'selected':''}" data-save-folder="${esc(c.id)}:${esc(f.id)}">${icon('folder')}<span>${esc(folderPath(c,f.id))}</span></div>`).join('')}`).join('')||'<div class="save-no-results">No collections or folders</div>'}</div></div><footer><button id="newCollection" class="save-link">New Collection</button>${c?'<button id="newFolder" class="save-link">New folder</button>':''}<span></span><button id="cancelSave">Cancel</button><button id="confirmSave" class="save-primary" ${c?'':'disabled'}>Save</button></footer></div></div>`}
-function saveTargetFor(r){const c=state.collections.find(c=>c.items.some(x=>x.id===r.id));return c?{collectionId:c.id,folderId:r.folderId||null}:null}
+function saveTargetFor(r){const c=state.collections.find(c=>c.items.some(x=>x.id===r.id));if(c)return {collectionId:c.id,folderId:r.folderId||null};const proposed=requestDraftDestinations.get(r.id),target=state.collections.find(c=>c.id===proposed?.collectionId);return target?{collectionId:target.id,folderId:target.folders.some(folder=>folder.id===proposed.folderId)?proposed.folderId:null}:null}
 async function confirmRequestSave(){
  if(saveInProgress)return;
  const r=reqs().find(r=>r.id===saveRequestId),target=state.collections.find(c=>c.id===saveTarget?.collectionId);
  if(!r||!target)return;
  const saved={...cloneRequest(r),name:$('#saveRequestName').value.trim()||'Untitled Request',folderId:target.folders.some(f=>f.id===saveTarget.folderId)?saveTarget.folderId:null};
- const snapshot=workspaceSnapshot(),destination=snapshot.collections.find(c=>c.id===target.id),savedIndex=destination.items.findIndex(x=>x.id===r.id);for(const c of snapshot.collections)c.items=c.items.filter(x=>x.id!==r.id);if(savedIndex<0)destination.items.push(saved);else destination.items.splice(savedIndex,0,saved);delete snapshot.editorSession.requestBaselines[r.id];
+ const snapshot=workspaceSnapshot(),destination=snapshot.collections.find(c=>c.id===target.id),savedIndex=destination.items.findIndex(x=>x.id===r.id);for(const c of snapshot.collections)c.items=c.items.filter(x=>x.id!==r.id);if(savedIndex<0)destination.items.push(saved);else destination.items.splice(savedIndex,0,saved);delete snapshot.editorSession.requestBaselines[r.id];snapshot.editorSession.draftRequests=snapshot.editorSession.draftRequests.filter(draft=>draft.id!==r.id);delete snapshot.editorSession.draftDestinations[r.id];
  const closeAfterSave=saveCloseTarget;saveInProgress=true;saveError='';$('.save-modal').setAttribute('aria-busy','true');$('.save-modal').inert=true;$('#confirmSave').textContent='Saving…';
  try{
   cancelScheduledPersistence();await invoke('save_workspace',{workspace:snapshot,workspaceId:workspaceCatalog.find(w=>w.active)?.id});
   const owner=state.collections.find(c=>c.items.some(x=>x.id===r.id));if(owner!==target){if(owner)owner.items=owner.items.filter(x=>x.id!==r.id);target.items.push(r)}
-  Object.assign(r,saved);setRequestBaseline(r);showSave=false;saveTarget=null;saveCloseTarget=null;saveRequestId=null;saveError='';saveInProgress=false;
+  requestDrafts=requestDrafts.filter(draft=>draft.id!==r.id);requestDraftDestinations.delete(r.id);
+  // File reads may finish while the dialog is saving. Keep those newer edits
+  // and use the confirmed snapshot as their saved baseline.
+  Object.assign(r,{name:saved.name,folderId:saved.folderId});setRequestBaseline(saved);showSave=false;saveTarget=null;saveCloseTarget=null;saveRequestId=null;saveError='';saveInProgress=false;persist();
   collapsedCollections.delete(target.id);revealFolder(target,r.folderId);
   if(closeAfterSave)removeWorkspaceTab(closeAfterSave);else{render();toast('Request saved')}
- }catch(error){saveInProgress=false;saveError='Could not save request: '+String(error?.message||error);render();$('#confirmSave')?.focus()}
+ }catch(error){saveInProgress=false;saveError='Could not save request: '+String(error?.message||error);render();$('#confirmSave')?.focus();if(persistencePending)persist()}
 }
-function bindSave(){if(!showSave)return;$('#closeSave').onclick=cancelSaveDialog;$('#cancelSave').onclick=cancelSaveDialog;$('#saveRequestName').oninput=e=>{saveNameDraft=e.target.value};$('#saveCollectionFilter').oninput=e=>{saveCollectionFilter=e.target.value;render();$('#saveCollectionFilter')?.focus()};document.querySelectorAll('[data-save-collection]').forEach(b=>b.onclick=()=>{saveTarget={collectionId:b.dataset.saveCollection,folderId:null};render()});document.querySelectorAll('[data-save-folder]').forEach(b=>b.onclick=()=>{const [collectionId,folderId]=b.dataset.saveFolder.split(':');saveTarget={collectionId,folderId};render()});$('#newCollection').onclick=()=>openEntityDialog('create','collection',null,null,true);$('#newFolder')?.addEventListener('click',()=>openEntityDialog('create','folder',saveTarget.collectionId,saveTarget.folderId,true));$('#confirmSave')?.addEventListener('click',confirmRequestSave)}
+function bindSave(){if(!showSave)return;if(saveInProgress){$('.save-modal').inert=true;$('.save-modal').setAttribute('aria-busy','true');$('#confirmSave').textContent='Saving…';return}$('#closeSave').onclick=cancelSaveDialog;$('#cancelSave').onclick=cancelSaveDialog;$('#saveRequestName').oninput=e=>{saveNameDraft=e.target.value};$('#saveCollectionFilter').oninput=e=>{saveCollectionFilter=e.target.value;render();$('#saveCollectionFilter')?.focus()};document.querySelectorAll('[data-save-collection]').forEach(b=>b.onclick=()=>{saveTarget={collectionId:b.dataset.saveCollection,folderId:null};render()});document.querySelectorAll('[data-save-folder]').forEach(b=>b.onclick=()=>{const [collectionId,folderId]=b.dataset.saveFolder.split(':');saveTarget={collectionId,folderId};render()});$('#newCollection').onclick=()=>openEntityDialog('create','collection',null,null,true);$('#newFolder')?.addEventListener('click',()=>openEntityDialog('create','folder',saveTarget.collectionId,saveTarget.folderId,true));$('#confirmSave')?.addEventListener('click',confirmRequestSave)}
 document.addEventListener('keydown',e=>{
  if(!closePromptTarget&&!showSave)return;
  if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(entityDialog){entityDialog=null;render()}else if(closePromptTarget){closePromptTarget=null;render()}else cancelSaveDialog();return}
@@ -673,7 +1069,14 @@ document.addEventListener('keydown',event=>{
  if(event.key==='Tab'){const fields=[...$('.env-modal').querySelectorAll('button:not(:disabled),input:not(:disabled)')];if(!fields.length)return;const first=fields[0],last=fields.at(-1);if(event.shiftKey&&(document.activeElement===first||!$('.env-modal').contains(document.activeElement))){event.preventDefault();last.focus()}else if(!event.shiftKey&&(document.activeElement===last||!$('.env-modal').contains(document.activeElement))){event.preventDefault();first.focus()}}
 },true);
 
-function newRequest(collectionId=null,folderId=null){sync();let c=state.collections.find(c=>c.id===collectionId);if(!c&&!collectionId){const active=reqs().find(r=>r.id===selectedTab);c=state.collections.find(c=>c.id===treeSelection?.collectionId)||state.collections.find(c=>c.items.includes(active))||state.collections[0];if(treeSelection?.kind==='folder')folderId=treeSelection.id}if(!c){c={id:uniqueId('c'),name:'My Collection',items:[],folders:[]};state.collections.push(c)}const r={id:uniqueId('r'),name:'Untitled Request',method:'GET',url:'',headers:[],params:[],body:'',folderId:(c.folders||[]).some(f=>f.id===folderId)?folderId:null};c.items.push(r);markRequestUnsaved(r);collapsedCollections.delete(c.id);revealFolder(c,r.folderId);sidebarFilter='';openTabs.push(r.id);selectedTab=r.id;treeSelection={kind:'request',id:r.id,collectionId:c.id};response=null;activeTab='Params';persist();render()}
+function addRequestDraft(request,destination=null){request.folderId=null;requestDrafts.push(request);markRequestUnsaved(request);if(destination?.collectionId)requestDraftDestinations.set(request.id,cloneRequest(destination));return request}
+function newRequest(collectionId=null,folderId=null){
+ sync();let collection=state.collections.find(c=>c.id===collectionId);
+ if(!collection&&!collectionId){const active=reqs().find(r=>r.id===selectedTab),prior=active&&saveTargetFor(active);collection=state.collections.find(c=>c.id===treeSelection?.collectionId)||state.collections.find(c=>c.id===prior?.collectionId)||state.collections[0];if(treeSelection?.kind==='folder')folderId=treeSelection.id}
+ const destination=collection?{collectionId:collection.id,folderId:collection.folders.some(folder=>folder.id===folderId)?folderId:null}:null;
+ const request=addRequestDraft({id:uniqueId('r'),name:'Untitled Request',method:'GET',url:'',headers:[],params:[],body:'',folderId:null},destination);
+ openTabs.push(request.id);selectedTab=request.id;treeSelection=null;response=null;activeTab='Params';persist();render();
+}
 
 function revealSelectedRequestTab(strip){
  if(!strip?.isConnected||!strip.clientWidth)return;
@@ -742,10 +1145,29 @@ document.addEventListener('keydown',event=>{
 },true);
 if(window.__TAURI_INTERNALS__){
  listen('open-import',openImport);
+ listen('app-undo',()=>{if(!requestEditAllowed())return;if(workspaceUndo.undo.length)restoreEditorSnapshot(false);else restoreRequestEdit(false,null)});
+ listen('app-redo',()=>{if(!requestEditAllowed())return;if(workspaceUndo.redo.length)restoreEditorSnapshot(true);else restoreRequestEdit(true,null)});
  const nativeWindow=getCurrentWindow();let closing=false;
- nativeWindow.onCloseRequested(async event=>{if(closing||workspaceError)return;event.preventDefault();if(workspaceBusy||gitBusy||envSaving)return;try{if(settingsPanel)await settingsPanel.flush();sync();await flushPersistence(true);closing=true;await nativeWindow.destroy()}catch(error){toast('Could not save before closing: '+String(error?.message||error))}});
+ nativeWindow.onCloseRequested(async event=>{if(closing||workspaceError)return;event.preventDefault();if(workspaceBusy||gitBusy||envSaving||saveInProgress)return;try{if(settingsPanel)await settingsPanel.flush();sync();await flushPersistence(true);closing=true;await nativeWindow.destroy()}catch(error){toast('Could not save before closing: '+String(error?.message||error))}});
 }
-function importData(data){if(!data||typeof data!=='object'||Array.isArray(data))throw Error('Select a Collection JSON object');const id=prefix=>prefix+crypto.randomUUID();if(data&&(data.info||data.collection?.info||typeof data.name==='string'&&Array.isArray(data.folders)&&Array.isArray(data.requests))){const parsed=parseCollection(data,id);state.collections.push(parsed.collection);parsed.collection.items.forEach(setRequestBaseline);view='collections';sidebarFilter='';collapsedCollections.delete(parsed.collection.id);const first=parsed.collection.items[0];if(first){openTabs.push(first.id);selectedTab=first.id;response=null;activeTab='Params'}return parsed.warnings}if(Array.isArray(data.values)){state.environments.push({id:id('e'),name:data.name||'Imported environment',values:Object.fromEntries(data.values.filter(v=>v.enabled!==false).map(v=>[v.key,v.value]))});return}if(Array.isArray(data.collections)){const incoming=normalizeWorkspace(JSON.parse(JSON.stringify(data)));incoming.collections.forEach(c=>{c.id=id('c');const folderIds=new Map((c.folders||[]).map(f=>[f.id,id('f')]));c.folders=(c.folders||[]).map(f=>({...f,id:folderIds.get(f.id),parentId:folderIds.get(f.parentId)||null}));c.items.forEach(r=>{r.id=id('r');r.folderId=folderIds.get(r.folderId)||null;setRequestBaseline(r)});state.collections.push(c)});incoming.environments.forEach(e=>{e.id=id('e');state.environments.push(e)});return}throw Error('Expected Postman or Hoppscotch collection, environment, or LocalPostman workspace')}
+function importData(data){
+ if(!data||typeof data!=='object'||Array.isArray(data))throw Error('Select a Collection JSON object');const id=prefix=>prefix+crypto.randomUUID();
+ if(data.info||data.collection?.info||typeof data.name==='string'&&Array.isArray(data.folders)&&Array.isArray(data.requests)){
+  const parsed=parseCollection(data,id);state.collections.push(parsed.collection);parsed.collection.items.forEach(setRequestBaseline);view='collections';sidebarFilter='';collapsedCollections.delete(parsed.collection.id);const first=parsed.collection.items[0];if(first){openTabs.push(first.id);selectedTab=first.id;response=null;activeTab='Params'}return parsed.warnings;
+ }
+ if(Array.isArray(data.values)){state.environments.push({id:id('e'),name:data.name||'Imported environment',values:Object.fromEntries(data.values.filter(v=>v.enabled!==false).map(v=>[v.key,v.value]))});return}
+ if(Array.isArray(data.collections)){
+  const incoming=normalizeWorkspace(cloneRequest(data)),session=incoming.editorSession||{},baselines=session.requestBaselines||{},collectionIds=new Map(),folderMaps=new Map(),draftIds=new Set(),drafts=[];
+  for(const collection of incoming.collections){
+   const originalId=collection.id;collection.id=id('c');collectionIds.set(originalId,collection.id);const folderIds=new Map(collection.folders.map(folder=>[folder.id,id('f')]));folderMaps.set(originalId,folderIds);collection.folders=collection.folders.map(folder=>({...folder,id:folderIds.get(folder.id),parentId:folderIds.get(folder.parentId)||null}));
+   const saved=[];for(const request of collection.items){const originalRequestId=request.id;request.id=id('r');request.folderId=folderIds.get(request.folderId)||null;if(Object.hasOwn(baselines,originalRequestId)&&baselines[originalRequestId]===null){draftIds.add(originalRequestId);drafts.push({request,destination:{collectionId:collection.id,folderId:request.folderId}})}else{saved.push(request);setRequestBaseline(request)}}collection.items=saved;
+  }
+  for(const request of session.draftRequests||[]){if(draftIds.has(request.id))continue;draftIds.add(request.id);const proposed=session.draftDestinations?.[request.id],collectionId=collectionIds.get(proposed?.collectionId),folderId=folderMaps.get(proposed?.collectionId)?.get(proposed?.folderId)||null;request.id=id('r');drafts.push({request,destination:collectionId?{collectionId,folderId}:null})}
+  state.collections.push(...incoming.collections);for(const {request,destination} of drafts){addRequestDraft(request,destination);openTabs.push(request.id)}
+  for(const environment of incoming.environments){environment.id=id('e');state.environments.push(environment)}return;
+ }
+ throw Error('Expected Postman or Hoppscotch collection, environment, or LocalPostman workspace');
+}
 function enabledEntries(map,resolveValue=resolve){return mapRows(map).filter(x=>x.enabled!==false&&x.key).map(x=>[resolveValue(x.key),resolveValue(String(x.value??''))])}
 function serializeBody(r,resolveValue=resolve){if(r.bodyType==='none'||r.bodyType==='binary')return null;if(r.bodyType==='graphql')return JSON.stringify({query:resolveValue(r.graphqlQuery||''),variables:JSON.parse(resolveValue(r.graphqlVariables||'{}'))});if(r.bodyType==='urlencoded')return new URLSearchParams(enabledEntries(r.bodyFields,resolveValue)).toString();if(r.bodyType==='form-data')return null;return r.body?resolveValue(r.body):null}
 function resolve(s){const env=environmentValues();return String(s??'').replace(/\{\{(.*?)\}\}/g,(original,k)=>env[k.trim()]??original)}
@@ -768,17 +1190,38 @@ async function send(){
  const id=selectedTab;if(requestPending.has(id)||!reqs().some(r=>r.id===id))return;
  sync({commitQuery:true});const sentSnapshot=cloneRequest(reqs().find(r=>r.id===id));requestPending.add(id);updateSendButton();
  let resolveCancel;requestCancelResolvers.set(id,()=>resolveCancel?.());
- try{const request=resolvedRequest(sentSnapshot),result=await Promise.race([invoke('send_request',{request,requestId:id}),new Promise((_,reject)=>{resolveCancel=()=>reject(Error('REQUEST_CANCELED'))})]);if(requestCanceled.has(id)){requestCanceled.delete(id);return}tabResponses[id]=result;state.history.unshift({...sentSnapshot,id:uniqueId('h'),at:Date.now(),url:request.url});state.history=state.history.slice(0,60);persist();if(selectedTab===id){sync();response=result;render()}}
+ try{const request=resolvedRequest(sentSnapshot),result=await Promise.race([invoke('send_request',{request,requestId:id}),new Promise((_,reject)=>{resolveCancel=()=>reject(Error('REQUEST_CANCELED'))})]);if(requestCanceled.has(id)){requestCanceled.delete(id);return}result.response_url||=request.url;tabResponses[id]=result;state.history.unshift({...sentSnapshot,id:uniqueId('h'),at:Date.now(),url:request.url});state.history=state.history.slice(0,60);persist();if(selectedTab===id){sync();response=result;render()}}
  catch(error){if(requestCanceled.has(id)){requestCanceled.delete(id);return}const result={ok:false,status:'ERROR',time_ms:0,body:String(error)};tabResponses[id]=result;if(selectedTab===id){sync();response=result;render()}}
  finally{requestPending.delete(id);requestCanceled.delete(id);requestCancelResolvers.delete(id);if(selectedTab===id)updateSendButton()}
 }
 async function cancelSend(){const id=selectedTab;if(!requestPending.has(id)||requestCanceled.has(id))return;requestCanceled.add(id);requestCancelResolvers.get(id)?.();const button=$('#send');if(button){button.disabled=true;button.textContent='Cancelling…';button.setAttribute('aria-busy','true')}try{await invoke('cancel_send_request',{requestId:id})}catch(error){requestCanceled.delete(id);if(button)updateSendButton();toast(String(error?.message||error))}}
-function updateSendButton(){const button=$('#send');if(!button)return;const pending=requestPending.has(selectedTab),canceling=requestCanceled.has(selectedTab);button.disabled=canceling;button.textContent=canceling?'Cancelling…':pending?'Cancel':'Send';button.setAttribute('aria-busy',String(pending));button.setAttribute('aria-label',pending?'Cancel request':'Send request')}
+function closeSendOptions({restoreFocus=false}={}){const menu=$('#sendOptionsMenu'),toggle=$('#sendMenuButton');if(menu)menu.hidden=true;toggle?.setAttribute('aria-expanded','false');if(restoreFocus&&!toggle?.disabled)toggle?.focus()}
+function updateSendOptions(){const pending=requestPending.has(selectedTab),toggle=$('#sendMenuButton'),download=$('#downloadResponse');if(toggle)toggle.disabled=pending;if(download)download.disabled=!response||pending||responseDownloadPending;if(pending)closeSendOptions()}
+async function copyRequestAsCurl(){try{sync();const code=generateCodeSnippet(resolvedRequest(current()),'curl');if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(code);else{const input=document.createElement('textarea');input.value=code;document.body.append(input);input.select();document.execCommand('copy');input.remove()}toast('Copied as cURL')}catch{toast('Unable to copy cURL')}}
+async function downloadResponse(){
+ if(!response||requestPending.has(selectedTab)||responseDownloadPending)return;
+ const savedResponse=response;responseDownloadPending=true;closeSendOptions();updateSendOptions();
+ try{const contentType=Object.entries(savedResponse.headers||{}).find(([key])=>key.toLowerCase()==='content-type')?.[1]||'';const path=await invoke('export_response',{body:typeof savedResponse.body==='string'?savedResponse.body:JSON.stringify(savedResponse.body,null,2),contentType});if(path)toast(path)}
+ catch(error){toast(String(error?.message||error))}
+ finally{responseDownloadPending=false;updateSendOptions()}
+}
+function bindSendOptions(){
+ const toggle=$('#sendMenuButton'),menu=$('#sendOptionsMenu'),download=$('#downloadResponse'),copy=$('#copyCurl');if(!toggle||!menu||!download)return;
+ const open=()=>{if(toggle.disabled)return;menu.hidden=false;toggle.setAttribute('aria-expanded','true');if(!download.disabled)download.focus();else if(copy&&!copy.disabled)copy.focus()};
+ toggle.onclick=()=>menu.hidden?open():closeSendOptions();
+ toggle.onkeydown=event=>{if(['ArrowDown','ArrowUp'].includes(event.key)){event.preventDefault();open()}};
+ menu.onkeydown=event=>{if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){event.preventDefault();const items=[copy,download].filter(item=>item&&!item.disabled),index=items.indexOf(document.activeElement),next=event.key==='Home'?0:event.key==='End'?items.length-1:(index+(event.key==='ArrowDown'?1:-1)+items.length)%items.length;items[next]?.focus()}else if(event.key==='Tab')closeSendOptions()};
+ download.onclick=downloadResponse;if(copy)copy.onclick=()=>{closeSendOptions();copyRequestAsCurl()};updateSendOptions();
+}
+document.addEventListener('click',event=>{if(!event.target.closest('.send-control'))closeSendOptions()});
+document.addEventListener('keydown',event=>{const menu=$('#sendOptionsMenu');if(event.key==='Escape'&&menu&&!menu.hidden){event.preventDefault();event.stopPropagation();closeSendOptions({restoreFocus:true})}});
+function updateSendButton(){const button=$('#send');if(!button)return;const pending=requestPending.has(selectedTab),canceling=requestCanceled.has(selectedTab);button.disabled=canceling;button.textContent=canceling?'Cancelling…':pending?'Cancel':'Send';button.setAttribute('aria-busy',String(pending));button.setAttribute('aria-label',pending?'Cancel request':'Send request');updateSendOptions()}
 
 function localizeApplication(){
  for(const node of document.querySelectorAll('.tab-title,.tree-label,.collection-head strong,#workspaceMenu,#envSelect option:not([value=""]),.env-list [data-pick-env] span,.env-rows,.response-code,.response-headers,.mock-route-item strong,.mock-route-item small,.mock-runtime-url code,.mock-card>span,.service-card strong,.git-path-label input,.workspace-name,.snippet-source,.script-preserved textarea,.unsaved-modal>p strong,.save-to strong,.history-list [data-history]>span:not(.tree-method),.save-collection>span,.save-folder>span,[data-edit-env],.mock-route-heading>strong,.mock-card>span,.service-item>span,.service-list-item>span'))node.setAttribute('data-no-translate','');
  for(const select of document.querySelectorAll('#envSelect,#serviceCollection,#serviceEnvironment,#mockCollection,#deployMockSelect,#entityDestination'))for(const option of select.options)if(option.value)option.setAttribute('data-no-translate','');
  if(typeof translateUi==='function')translateUi(document);
+ if(typeof undoLabelTimer!=='undefined')pushUndoMenuLabels();
 }
 if(typeof observeUi==='function')observeUi(document.body);
 function status(){invoke('git_status').then(x=>{const e=$('#gitStatus');if(e)e.textContent=x.replaceAll('\n',' ')||'Git: clean'}).catch(()=>{const e=$('#gitStatus');if(e)e.textContent='Git: not configured'})}
@@ -788,6 +1231,7 @@ function applyAppPreferences(){
  const g=appSettings.general,root=document.documentElement;
  root.classList.toggle('hide-tab-icons',g.showIconsWithTabNames===false);
  document.querySelectorAll('input[list],input[data-autocomplete-list]').forEach(input=>{if(input.hasAttribute('list'))input.dataset.autocompleteList=input.getAttribute('list');if(input.dataset.autocompleteList==='variableSuggestions'||g.variableAutocomplete===false)input.removeAttribute('list');else input.setAttribute('list',input.dataset.autocompleteList)});if(g.variableAutocomplete===false)closeVariableSuggest();
+ if(document.documentElement.lang==='zh-CN')pushUndoMenuLabels();
 }
 function editorPreferences(textarea,event){
  const g=appSettings.general;
@@ -814,6 +1258,7 @@ function openAppSettings(){
 }
 async function settingsChange(next){
  const previous=appSettings;sync();appSettings=next;
+ trimEditorHistory();
  let changed=false;
  if(next.general.twoPane!==undefined&&next.general.twoPane!==previous.general.twoPane){layout.twoPane=next.general.twoPane;changed=true}
  if(next.general.swapSidebars!==undefined&&next.general.swapSidebars!==previous.general.swapSidebars){layout.sidebarSide=next.general.swapSidebars?'right':'left';changed=true}
@@ -829,11 +1274,12 @@ async function settingsResetWorkspace(){
  state=candidate;restoreRequestSession();tabResponses={};response=null;treeSelection=null;selectedMockId='';serviceDrafts={};mockDraft=null;render();
 }
 if(typeof createSettingsPanel==='function')settingsPanel=createSettingsPanel({invoke,onChange:settingsChange,
+ getUndoSnapshotBytes:()=>JSON.stringify(editorSnapshot()).length*2,
  onExport:async()=>{sync();await flushPersistence(true);const path=await invoke('export_workspace',{workspace:workspaceSnapshot()});return path},
  onImport:()=>openImport({fromSettings:true}),onClearHistory:settingsClearHistory,onReset:settingsResetWorkspace});
 document.addEventListener('keydown',event=>{
  if(settingsPanel?.isOpen()&&!showImport){event.stopImmediatePropagation();return}
- if(appSettings.shortcuts.enabled===false){if(event.metaKey||event.ctrlKey)event.stopImmediatePropagation();return}
+ if(appSettings.shortcuts.enabled===false){if((event.metaKey||event.ctrlKey)&&!event.target.closest?.('input,textarea,[contenteditable=true],[role=textbox]'))event.stopImmediatePropagation();return}
  if(!(event.metaKey||event.ctrlKey))return;
  if(showEnv||showSave||showImport||entityDialog||closePromptTarget||workspaceDialog||workspaceMenuOpen||gitReview)return;
  const key=event.key.toLowerCase();
@@ -1024,10 +1470,11 @@ window.addEventListener('pagehide',()=>{if(persistencePending&&!workspaceError)f
 
 function snippetRequest(){return resolvedRequest(current())}
 function snippetCode(){try{return generateCodeSnippet(snippetRequest(),snippetLang)}catch(e){return '// Unable to generate code: '+e.message}}
-function snippetPanel(){return `<aside class="code-snippet-panel" aria-label="Code snippet"><header><h2>Code snippet</h2><button id="closeSnippet" aria-label="Close code snippet">${icon('close')}</button></header><div class="snippet-controls"><select id="snippetLanguage" aria-label="Code snippet language">${snippetLanguages.map(([id,name])=>`<option value="${id}" ${snippetLang===id?'selected':''}>${name}</option>`).join('')}</select><button id="copySnippet" title="Copy snippet">Copy</button></div><pre class="snippet-source"><code>${esc(snippetCode())}</code></pre></aside>`}
+function snippetPanel(){return `<aside class="code-snippet-panel" aria-label="Code snippet"><header><h2>Code snippet</h2><button id="closeSnippet" aria-label="Close code snippet">${icon('close')}</button></header><div class="snippet-controls"><select id="snippetLanguage" aria-label="Code snippet language">${snippetLanguages.map(([id,name])=>`<option value="${id}" ${snippetLang===id?'selected':''}>${name}</option>`).join('')}</select><button id="copySnippet" title="Copy snippet">Copy</button></div><pre class="snippet-source" tabindex="0" role="textbox" aria-readonly="true" aria-multiline="true" aria-label="Code snippet source"><code>${esc(snippetCode())}</code></pre></aside>`}
 function bindSnippet(){
- const open=()=>{sync();showSnippet=!showSnippet;render()};$('#codeSnippet')?.addEventListener('click',open);
+ const focusSource=()=>$('.snippet-source')?.focus({preventScroll:true});
+ const open=()=>{sync();showSnippet=!showSnippet;render();if(showSnippet)focusSource()};if($('#codeSnippet'))$('#codeSnippet').onclick=open;
  $('#requestMore')?.addEventListener('click',()=>{if($('#requestActionsMenu')){$('#requestActionsMenu').remove();return}const menu=document.createElement('div');menu.id='requestActionsMenu';menu.className='request-actions-menu';menu.setAttribute('role','menu');menu.innerHTML='<button role="menuitem" id="openCodeSnippet">Code snippet</button>';$('#requestMore').parentElement.append(menu);$('#openCodeSnippet').onclick=()=>{sync();showSnippet=true;render()}});
- $('#closeSnippet')?.addEventListener('click',()=>{showSnippet=false;render()});$('#snippetLanguage')?.addEventListener('change',e=>{snippetLang=e.target.value;render()});$('#copySnippet')?.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(snippetCode());$('#copySnippet').textContent='Copied';setTimeout(()=>{if($('#copySnippet'))$('#copySnippet').textContent='Copy'},1500)}catch{const area=document.createElement('textarea');area.value=snippetCode();document.body.append(area);area.select();document.execCommand('copy');area.remove();toast('Copied')}});
+ $('#closeSnippet')?.addEventListener('click',()=>{showSnippet=false;render()});if($('#snippetLanguage'))$('#snippetLanguage').onchange=e=>{snippetLang=e.target.value;render();focusSource()};$('#copySnippet')?.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(snippetCode());$('#copySnippet').textContent='Copied';setTimeout(()=>{if($('#copySnippet'))$('#copySnippet').textContent='Copy'},1500)}catch{const area=document.createElement('textarea');area.value=snippetCode();document.body.append(area);area.select();document.execCommand('copy');area.remove();toast('Copied')}});
  document.querySelector('.shell')?.classList.toggle('has-code-snippet',showSnippet&&!isMockTab()&&!!$('#requestName'));
 }

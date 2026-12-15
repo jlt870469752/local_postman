@@ -24,7 +24,7 @@ pub(crate) struct RequestSettings {
 pub fn defaults() -> Value {
     json!({
      "general":{"language":"en","httpVersion":"auto","timeout":0,"maxResponseSize":50,"verifySsl":true,"sslKeyLog":false,"sslKeyLogPath":"","disableCookies":false,"responseFormat":"auto","workingDirectory":"","readOutsideWorkingDirectory":false,"sendNoCacheHeader":false,"sendPostmanTokenHeader":false,"followRedirects":true,"redirectWithOriginalMethod":false,"followAuthorizationHeader":false,"maxRedirects":10,"requestValidation":true,"trimKeysAndValues":false,"variableAutocomplete":true,"alwaysAskClosingUnsavedTabs":true,"showIconsWithTabNames":true,"twoPane":false,"swapSidebars":false,"editorFontFamily":"ui-monospace, SFMono-Regular, Menlo, monospace","editorFontSize":12,"editorTabSize":2,"editorIndentation":"spaces","editorAutoCloseBrackets":true,"editorAutoCloseQuotes":true,"editorLineWrap":true,"editorFormatOnPaste":false},
-     "theme":{"mode":"light","accent":"orange"},"shortcuts":{"enabled":true},
+     "theme":{"mode":"light","accent":"orange"},"shortcuts":{"enabled":true},"data":{"undoHistoryLimit":100},
      "certificates":{"caEnabled":false,"caPath":"","clients":[]},
      "proxy":{"useSystem":true,"enabled":false,"type":"http","host":"","port":8080,"username":"","password":"","bypass":""},
      "update":{"automaticCheck":false}
@@ -119,6 +119,10 @@ pub fn normalize(input: &Value) -> Result<Value, String> {
     }
     if g["sslKeyLog"] == true {
         return Err("SSL/TLS key logging is not supported by the current native TLS engine".into());
+    }
+    let undo_limit = settings["data"]["undoHistoryLimit"].as_u64().unwrap_or(0);
+    if !(10..=1000).contains(&undo_limit) {
+        return Err("Undo history limit must be 10–1000".into());
     }
     if settings["update"]["automaticCheck"] == true {
         return Err("Automatic updates require a configured signed release feed; this development build has none".into());

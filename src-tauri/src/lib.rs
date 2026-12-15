@@ -33,8 +33,12 @@ struct ApiResponse {
     ok: bool,
     status: u16,
     time_ms: u128,
+    time_to_headers_ms: u128,
+    body_download_ms: u128,
     body: String,
     headers: std::collections::HashMap<String, String>,
+    set_cookie_headers: Vec<String>,
+    response_url: String,
     size: usize,
 }
 #[derive(Default)]
@@ -72,6 +76,52 @@ fn storage_lock() -> Result<std::sync::MutexGuard<'static, ()>, String> {
         .lock()
         .map_err(|_| "工作区存储锁不可用".into())
 }
+#[tauri::command]
+async fn editor_undo_labels(
+    app: tauri::AppHandle<tauri::Wry>,
+    undo: Option<String>,
+    redo: Option<String>,
+) -> Result<(), String> {
+    app.clone().run_on_main_thread(move || {
+        let menu = match app.menu() {
+            Some(menu) => menu,
+            None => return,
+        };
+        // undo/redo live inside the Edit submenu, so a top-level menu.get()
+        // never finds them. Walk into the submenu to reach the real items.
+        let submenu = menu.items().ok().and_then(|items| {
+            items.into_iter().find_map(|kind| match kind {
+                tauri::menu::MenuItemKind::Submenu(sub) => match sub.text() {
+                    Ok(text) if text == "Edit" => Some(sub),
+                    _ => None,
+                },
+                _ => None,
+            })
+        });
+        let Some(submenu) = submenu else {
+            eprintln!("editor_undo_labels: Edit submenu not found");
+            return;
+        };
+        let undo_label = undo.filter(|text| !text.trim().is_empty()).unwrap_or_else(|| "Undo".into());
+        let redo_label = redo.filter(|text| !text.trim().is_empty()).unwrap_or_else(|| "Redo".into());
+        let update = |id: &str, label: String| -> tauri::Result<()> {
+            if let Some(kind) = submenu.get(id) {
+                if let tauri::menu::MenuItemKind::MenuItem(item) = kind {
+                    item.set_text(label)?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = update("undo", undo_label) {
+            eprintln!("Failed to update Undo menu label: {error}");
+        }
+        if let Err(error) = update("redo", redo_label) {
+            eprintln!("Failed to update Redo menu label: {error}");
+        }
+    })
+    .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn workspace_list() -> Result<Vec<workspace_catalog::WorkspaceInfo>, String> {
     background(|| {
@@ -326,6 +376,7 @@ async fn send_request_with_settings(
                 e.to_string()
             }
         })?;
+        let time_to_headers_ms = start.elapsed().as_millis();
         let status = response.status();
         if preferences::follows(settings, &request.settings)
             && [301, 302, 303, 307, 308].contains(&status.as_u16())
@@ -360,18 +411,30 @@ async fn send_request_with_settings(
                 continue;
             }
         }
+        let set_cookie_headers = response
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+            .collect();
+        let response_url = response.url().to_string();
         let (bytes, status, headers) = preferences::response_body(
             response,
             preferences::max_response_bytes(settings, &request.settings),
         )
         .await?;
+        let time_ms = start.elapsed().as_millis();
         return Ok(ApiResponse {
             ok: status.is_success(),
             status: status.as_u16(),
-            time_ms: start.elapsed().as_millis(),
+            time_ms,
+            time_to_headers_ms,
+            body_download_ms: time_ms.saturating_sub(time_to_headers_ms),
             size: bytes.len(),
             body: String::from_utf8_lossy(&bytes).into_owned(),
             headers,
+            set_cookie_headers,
+            response_url,
         });
     }
 }
@@ -640,7 +703,25 @@ pub fn run() {
                 if let tauri::menu::MenuItemKind::Submenu(submenu) = entry {
                     if submenu.text()? == "File" {
                         submenu.insert(&item, 0)?;
-                        break;
+                    } else if submenu.text()? == "Edit" {
+                        submenu.remove_at(1)?;
+                        submenu.remove_at(0)?;
+                        let undo = tauri::menu::MenuItem::with_id(
+                            app,
+                            "undo",
+                            "Undo",
+                            true,
+                            Some("CmdOrCtrl+Z"),
+                        )?;
+                        let redo = tauri::menu::MenuItem::with_id(
+                            app,
+                            "redo",
+                            "Redo",
+                            true,
+                            Some("CmdOrCtrl+Shift+Z"),
+                        )?;
+                        submenu.insert(&redo, 0)?;
+                        submenu.insert(&undo, 0)?;
                     }
                 }
             }
@@ -649,9 +730,14 @@ pub fn run() {
         .on_menu_event(|app, event| {
             if event.id().as_ref() == "import-request" {
                 let _ = app.emit("open-import", ());
+            } else if event.id().as_ref() == "undo" {
+                let _ = app.emit("app-undo", ());
+            } else if event.id().as_ref() == "redo" {
+                let _ = app.emit("app-redo", ());
             }
         })
         .invoke_handler(tauri::generate_handler![
+            editor_undo_labels,
             service_runtime::service_run,
             service_runtime::service_start,
             service_runtime::service_stop,
@@ -735,6 +821,7 @@ mod tests {
         assert_eq!(response.headers.get("content-length").unwrap(), "2");
         assert_eq!(response.size, if is_head { 0 } else { 2 });
         assert_eq!(response.status, 200);
+        assert!(response.set_cookie_headers.is_empty());
         thread.join().unwrap()
     }
     #[test]
@@ -760,6 +847,22 @@ mod tests {
             committed_workspace(serde_json::json!({"collections":[]})),
             serde_json::json!({"collections":[]})
         );
+    }
+    #[test]
+    fn git_export_never_includes_independent_tab_drafts_or_their_destinations() {
+        let saved = serde_json::json!({"id":"saved","name":"Saved","url":"https://example.test/saved"});
+        let workspace = serde_json::json!({
+            "collections":[{"id":"c","name":"APIs","items":[saved]}],
+            "editorSession":{
+                "draftRequests":[{"id":"draft","url":"https://example.test/draft","body":"private draft"}],
+                "draftDestinations":{"draft":{"collectionId":"c","folderId":null}},
+                "requestBaselines":{"draft":null},"openRequestTabs":["saved","draft"],"selectedRequestTab":"draft"
+            }
+        });
+        let exported = committed_workspace(workspace.clone());
+        assert_eq!(exported, serde_json::json!({"collections":[{"id":"c","name":"APIs","items":[saved]}]}));
+        assert_eq!(workspace["editorSession"]["draftRequests"].as_array().unwrap().len(), 1);
+        assert_eq!(workspace["collections"][0]["items"].as_array().unwrap().len(), 1);
     }
     fn base_request() -> ApiRequest {
         ApiRequest {
@@ -1000,6 +1103,36 @@ mod tests {
             }
             thread.join().unwrap();
         }
+    }
+    #[test]
+    fn response_preserves_multiple_set_cookie_headers_and_body_byte_size() {
+        let _guard = NETWORK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut settings = test_settings();
+        settings["general"]["disableCookies"] = serde_json::json!(true);
+        let cookies = [
+            "session=abc==; Path=/; HttpOnly; SameSite=Lax",
+            "theme=dark; Expires=Wed, 09 Jun 2032 10:18:14 GMT; Path=/; Secure",
+        ];
+        let body = "你好";
+        let (url, thread) = fixture(
+            format!(
+                "HTTP/1.1 200 OK\r\nSet-Cookie: {}\r\nSet-Cookie: {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cookies[0], cookies[1], body.len(), body
+            )
+            .into_bytes(),
+        );
+        let mut request = base_request();
+        request.method = "GET".into();
+        request.url = url.clone();
+        let response = call(request, &settings).unwrap();
+        thread.join().unwrap();
+        assert_eq!(response.set_cookie_headers, cookies);
+        assert_eq!(response.body, body);
+        assert_eq!(response.size, 6);
+        assert_eq!(response.response_url, format!("{url}/"));
+        let serialized = serde_json::to_value(&response).unwrap();
+        assert_eq!(serialized["set_cookie_headers"], serde_json::json!(cookies));
+        assert_eq!(serialized["size"], 6);
     }
     #[test]
     fn cookie_setting_persists_or_disables_cookie_jar() {

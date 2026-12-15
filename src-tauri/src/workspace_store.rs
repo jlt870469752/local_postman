@@ -36,27 +36,7 @@ pub fn validate(workspace: &Value) -> Result<(), String> {
         }
         if let Some(items) = collection.get("items").and_then(Value::as_array) {
             for item in items {
-                validate_record(item, "请求")?;
-                for field in ["name", "method", "url"] {
-                    optional_type(item, field, Value::is_string, "字符串")?;
-                }
-                for field in ["headers", "params", "bodyFields"] {
-                    optional_type(
-                        item,
-                        field,
-                        |value| value.is_array() || value.is_object(),
-                        "数组或对象",
-                    )?;
-                }
-                if let Some(rows) = item.get("headers").and_then(Value::as_array) {
-                    for row in rows {
-                        if !row.is_object() {
-                            return Err("Header 行必须是对象".into());
-                        }
-                    }
-                }
-                optional_type(item, "auth", Value::is_object, "对象")?;
-                optional_type(item, "settings", Value::is_object, "对象")?;
+                validate_request(item)?;
             }
         }
         if let Some(folders) = collection.get("folders").and_then(Value::as_array) {
@@ -99,6 +79,22 @@ pub fn validate(workspace: &Value) -> Result<(), String> {
     if let Some(session) = object.get("editorSession") {
         optional_type(session, "requestBaselines", Value::is_object, "对象")?;
         optional_type(session, "openRequestTabs", Value::is_array, "数组")?;
+        optional_type(session, "draftRequests", Value::is_array, "数组")?;
+        optional_type(session, "draftDestinations", Value::is_object, "对象")?;
+        if let Some(drafts) = session.get("draftRequests").and_then(Value::as_array) {
+            for draft in drafts {
+                validate_request(draft)?;
+            }
+        }
+        if let Some(destinations) = session.get("draftDestinations").and_then(Value::as_object) {
+            for destination in destinations.values() {
+                if !destination.is_object() {
+                    return Err("草稿保存位置必须是对象".into());
+                }
+                optional_type(destination, "collectionId", Value::is_string, "字符串")?;
+                optional_type(destination, "folderId", |value| value.is_null() || value.is_string(), "字符串或 null")?;
+            }
+        }
         if let Some(baselines) = session.get("requestBaselines").and_then(Value::as_object) {
             for baseline in baselines.values() {
                 optional_type(baseline, "auth", Value::is_object, "对象")?;
@@ -147,6 +143,35 @@ fn normalize_legacy_auth(workspace: &mut Value) {
             request_auth(request);
         }
     }
+    if let Some(drafts) = workspace
+        .get_mut("editorSession")
+        .and_then(|session| session.get_mut("draftRequests"))
+        .and_then(Value::as_array_mut)
+    {
+        for request in drafts {
+            request_auth(request);
+        }
+    }
+}
+
+fn validate_request(item: &Value) -> Result<(), String> {
+    validate_record(item, "请求")?;
+    for field in ["name", "method", "url"] {
+        optional_type(item, field, Value::is_string, "字符串")?;
+    }
+    for field in ["headers", "params", "bodyFields"] {
+        optional_type(item, field, |value| value.is_array() || value.is_object(), "数组或对象")?;
+    }
+    if let Some(rows) = item.get("headers").and_then(Value::as_array) {
+        for row in rows {
+            if !row.is_object() {
+                return Err("Header 行必须是对象".into());
+            }
+        }
+    }
+    optional_type(item, "auth", Value::is_object, "对象")?;
+    optional_type(item, "settings", Value::is_object, "对象")?;
+    Ok(())
 }
 
 fn validate_record(value: &Value, label: &str) -> Result<(), String> {
@@ -417,11 +442,68 @@ mod tests {
                 serde_json::json!({"collections":[{"id":"c","name":"APIs","items":[{"id":"r","auth":auth}]}]}),
                 serde_json::json!({"collections":[],"history":[{"id":"h","auth":auth}]}),
                 serde_json::json!({"collections":[],"editorSession":{"requestBaselines":{"r":{"id":"r","auth":auth}}}}),
+                serde_json::json!({"collections":[],"editorSession":{"draftRequests":[{"id":"r","auth":auth}]}}),
             ] {
                 assert!(decode(&serde_json::to_vec(&workspace).unwrap()).unwrap_err().contains("auth 必须是对象"));
                 assert!(save(&path, &workspace).unwrap_err().contains("auth 必须是对象"));
                 assert!(!path.exists());
             }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn independent_drafts_roundtrip_without_becoming_collection_requests() {
+        let dir = temp_dir();
+        let path = dir.join("workspace.json");
+        let workspace = serde_json::json!({
+            "collections":[{"id":"c","name":"APIs","items":[{"id":"saved","name":"Saved"}]}],
+            "editorSession":{
+                "draftRequests":[{
+                    "id":"draft","name":"Unsaved","method":"POST","url":"https://example.test/draft",
+                    "auth":null,"headers":[{"key":"X-Test","value":"draft","enabled":false}],
+                    "body":"{\"unsaved\":true}","binaryBytes":[0,128,255],"examples":[{"code":201,"body":"draft"}]
+                }],
+                "draftDestinations":{"draft":{"collectionId":"c","folderId":null}},
+                "requestBaselines":{"draft":null},
+                "openRequestTabs":["draft","saved"],"selectedRequestTab":"draft"
+            }
+        });
+        save(&path, &workspace).unwrap();
+        let restored = read(&path).unwrap();
+        assert_eq!(restored["collections"], workspace["collections"]);
+        assert_eq!(restored["editorSession"]["draftRequests"][0]["auth"], serde_json::json!({"type":"No Auth"}));
+        let mut expected = workspace.clone();
+        expected["editorSession"]["draftRequests"][0]["auth"] = serde_json::json!({"type":"No Auth"});
+        assert_eq!(restored, expected);
+        assert!(workspace["editorSession"]["draftRequests"][0]["auth"].is_null(), "Saving must not mutate the original draft snapshot");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_draft_records_and_destinations_cannot_overwrite_a_valid_workspace() {
+        let dir = temp_dir();
+        let path = dir.join("workspace.json");
+        let original = serde_json::json!({"collections":[]});
+        save(&path, &original).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        for session in [
+            serde_json::json!({"draftRequests":{}}),
+            serde_json::json!({"draftRequests":[null]}),
+            serde_json::json!({"draftRequests":[{}]}),
+            serde_json::json!({"draftRequests":[{"id":"draft","name":1}]}),
+            serde_json::json!({"draftRequests":[{"id":"draft","headers":1}]}),
+            serde_json::json!({"draftRequests":[{"id":"draft","headers":["bad"]}]}),
+            serde_json::json!({"draftRequests":[{"id":"draft","settings":false}]}),
+            serde_json::json!({"draftDestinations":[]}),
+            serde_json::json!({"draftDestinations":{"draft":null}}),
+            serde_json::json!({"draftDestinations":{"draft":{"collectionId":1}}}),
+            serde_json::json!({"draftDestinations":{"draft":{"collectionId":"c","folderId":false}}}),
+        ] {
+            let workspace = serde_json::json!({"collections":[],"editorSession":session});
+            assert!(decode(&serde_json::to_vec(&workspace).unwrap()).is_err(), "Invalid session: {session}");
+            assert!(save(&path, &workspace).is_err(), "Invalid session: {session}");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
         }
         fs::remove_dir_all(dir).unwrap();
     }

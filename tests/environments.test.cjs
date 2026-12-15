@@ -68,7 +68,9 @@ test('Saving environments repairs legacy null request auth while retaining draft
     assert.equal(h.$('.env-modal'), null);
     assert.equal(h.environment('local').currentValues.localketang, 'http://127.0.0.1:8000');
     const saved = h.writes.at(-1);
-    assert.deepEqual(saved.collections[0].items.map(item => item.auth), [{ type: 'No Auth' }, { type: 'No Auth' }]);
+    assert.deepEqual(saved.collections[0].items.map(item => item.auth), [{ type: 'No Auth' }]);
+    assert.deepEqual(saved.editorSession.draftRequests.map(item => [item.id, item.auth]), [['draft', { type: 'No Auth' }]]);
+    assert.equal(h.$('[data-open-request="draft"]'), null, 'Repairing an environment cannot add a draft to Collections');
     assert.deepEqual(saved.history[0].auth, { type: 'No Auth' });
     assert.deepEqual(saved.editorSession.requestBaselines.request.auth, { type: 'No Auth' });
     assert.equal(saved.editorSession.requestBaselines.request.name, 'Original request');

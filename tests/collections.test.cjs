@@ -148,9 +148,12 @@ async function harness(workspace = fixture()) {
       const child = h.collection('c-two').folders.find(f => f.name === 'New child'); assert.equal(child.parentId, parent.id);
       h.action('folder', child.id, 'rename'); h.fill('#entityName', 'Renamed child'); h.confirm();
       h.action('folder', child.id, 'add-request');
-      const created = h.collection('c-two').items.find(r => r.name === 'Untitled Request'); assert.equal(created.folderId, child.id);
+      const created = h.snapshot().editorSession.draftRequests.find(r => r.name === 'Untitled Request');
+      assert.ok(created); assert.equal(h.collection('c-two').items.some(r => r.id === created.id), false);
+      assert.equal(h.row('request', created.id), null, 'An unsaved request has no collection row');
       h.fill('#url', 'http://example.test/edited'); h.fill('#requestName', 'Edited request');
       h.click('[data-builder="Body"]'); h.click('[name="bodyType"][value="raw"]'); h.fill('#body', '{"edited":true}');
+      h.click('#save'); assert.ok(h.$(`[data-save-folder="c-two:${child.id}"].selected`)); h.click('#confirmSave'); await tick();
       h.click('[data-open-request="r-root"]');
       h.click(`[data-open-request="${created.id}"]`);
       assert.equal(h.$('#url').value, 'http://example.test/edited'); assert.equal(h.$('#requestName').value, 'Edited request'); assert.equal(h.$('#body').value, '{"edited":true}');
@@ -208,9 +211,9 @@ async function harness(workspace = fixture()) {
     const reloaded = await harness(saved);
     try {
       assert.ok(reloaded.$('.workspace-empty')); assert.equal(reloaded.collection('c-last').items.length, 0);
-      reloaded.click('#newTab'); assert.equal(reloaded.collection('c-last').items.length, 1);
+      reloaded.click('#newTab'); assert.equal(reloaded.collection('c-last').items.length, 0); assert.equal(reloaded.snapshot().editorSession.draftRequests.length, 1);
       reloaded.action('collection', 'c-last', 'delete'); reloaded.confirm(); assert.deepEqual(reloaded.snapshot().collections, []);
-      reloaded.click('#newTab'); assert.equal(reloaded.snapshot().collections.length, 1); assert.equal(reloaded.snapshot().collections[0].items.length, 1);
+      reloaded.click('#newTab'); assert.equal(reloaded.snapshot().collections.length, 0); assert.equal(reloaded.snapshot().editorSession.draftRequests.length, 2);
     } finally { await reloaded.close(); }
   });
   await test('Filtering keeps matching descendants and ancestor path, excluding unrelated items', async () => {
@@ -265,7 +268,8 @@ async function harness(workspace = fixture()) {
     const h = await harness(data);
     try {
       h.click('[data-view="services"]'); h.click('[data-mock-select="mock-A"]'); h.click('#newTab');
-      const created = h.snapshot().collections.flatMap(c => c.items).find(r => r.name === 'Untitled Request');
+      const created = h.snapshot().editorSession.draftRequests.find(r => r.name === 'Untitled Request');
+      h.fill('#url', 'http://example.test/request-beside-mocks'); h.click('#save'); h.click('[data-save-collection="c-one"]'); h.click('#confirmSave'); await tick();
       h.click('[data-mock-select="mock-B"]'); h.click(`[data-select-tab="${created.id}"]`); h.click('[data-view="collections"]');
       h.action('request', created.id, 'delete'); h.confirm();
       assert.equal(h.$('[data-select-tab="mock:mock-A"]').getAttribute('aria-selected'), 'true');

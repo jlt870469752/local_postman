@@ -78,6 +78,19 @@ test('Language selection translates application controls immediately and is rest
   } finally { await reopened.close(); }
 });
 
+test('Undo history memory hint stays translated when the estimate changes', async () => {
+  const h = await harness({ preferences: { general: { language: 'zh-CN' } } });
+  try {
+    h.click('#appSettings'); await settle();
+    h.click('[data-settings-section="data"]'); await settle();
+    const input = h.$('[data-preference="data.undoHistoryLimit"]');
+    const description = input.closest('.settings-row').querySelector('.settings-row-description p');
+    assert.match(description.textContent, /撤销和重做最多保留的工作区更改数量。此上限预计占用内存：/);
+    h.fill('[data-preference="data.undoHistoryLimit"]', '250');
+    assert.match(description.textContent, /撤销和重做最多保留的工作区更改数量。此上限预计占用内存：/);
+  } finally { await h.close(); }
+});
+
 test('User collection, folder, request, environment, history and workspace names remain unchanged in Chinese', async () => {
   const h = await harness({ preferences: { general: { language: 'zh-CN' } } });
   try {

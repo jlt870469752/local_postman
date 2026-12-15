@@ -15,11 +15,11 @@ npx tauri dev
 
 ## 当前功能
 
-- Collection、嵌套文件夹和请求的增删改查、复制、移动与删除撤销。
+- Collection、嵌套文件夹和请求的增删改查、复制、移动与删除撤销；同一集合或文件夹内的请求支持拖动排序、插入位置提示和边缘自动滚动，顺序自动保存。
 - 本地 Workspace 创建、搜索、切换、重命名与删除归档；各工作区独立保存集合、环境、历史和 Git 配置。
-- 多请求标签、未保存关闭提示、环境变量、Query/Headers 行编辑与 Bulk Edit。
+- 多请求标签、未保存关闭提示、环境变量、Query/Headers 行编辑与 Bulk Edit。新建标签、cURL 导入和历史重开先作为独立草稿，只有在保存窗口确认后才加入 Collection；草稿随本地编辑会话恢复，不参与 Collection 的 Mock、Runner 或 Git 导出。
 - cURL 和 Postman Collection v2/v2.1 JSON 导入；代码片段导出。
-- Bearer/Basic/API Key 认证、Raw/JSON、表单、GraphQL、Binary 请求；响应和本地历史。
+- Bearer/Basic/API Key 认证、Raw/JSON、表单、GraphQL、Binary 请求；响应和本地历史。响应区提供 Pretty、Raw、Cookies、Headers 标签，右侧显示状态、耗时和响应体大小；Send 下拉菜单可下载响应并选择本地保存路径。代码片段入口位于 Save 右侧。
 - 本地 Mock 关联 Collection、多接口独立返回、CORS、启动停止与请求日志。
 - 本地集合定时执行、Webhook 触发和顺序执行服务；服务仅在客户端运行时工作。
 - Git 打开工作目录、加载已有工作区、差异预览、提交/推送及仅允许快进的 Pull。仅提交 `localpostman-workspace.json`，保留仓库中的其他暂存文件。远程地址、Git 身份和凭据通过系统 Git 配置。

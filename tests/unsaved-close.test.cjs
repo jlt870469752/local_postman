@@ -62,7 +62,7 @@ async function harness(workspace = fixture(), storage = {}) {
   const closeTab = (id = activeId()) => click(`[data-close-tab="${id}"]`);
   const escape = () => w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   const snapshot = () => clone(saved ?? workspace);
-  const requests = () => snapshot().collections.flatMap(c => c.items);
+  const requests = () => [...snapshot().collections.flatMap(c => c.items), ...(snapshot().editorSession?.draftRequests || [])];
   const storageSnapshot = () => Object.fromEntries(Object.keys(w.localStorage).map(key => [key, w.localStorage.getItem(key)]));
   const dispose = async () => { if (releaseWrite) releaseWrite(); await flush(); assert.deepEqual(errors, [], 'UI handlers must not throw'); w.close(); };
   return { w, $, all, click, fill, select, tab, activeId, closeTab, escape, snapshot, requests, storageSnapshot, dispose,

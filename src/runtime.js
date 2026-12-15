@@ -28,6 +28,7 @@ export function createBrowserInvoke({ storage, download } = {}) {
       if (previous) { try { const decoded=JSON.parse(previous); if(!decoded||typeof decoded!=='object'||Array.isArray(decoded))throw Error('Invalid preferences');normalizeSettings(decoded); } catch { throw Error('SETTINGS_INVALID: Previous settings are corrupt; overwrite blocked'); } }
       const settings = normalizeSettings(args.settings);
       for (const [key,min,max] of [['timeout',0,86400000],['maxResponseSize',0,10240],['editorFontSize',8,32],['editorTabSize',1,8],['maxRedirects',0,100]]) if (!Number.isFinite(settings.general[key]) || settings.general[key]<min || settings.general[key]>max) throw Error('Invalid setting: '+key);
+      if (!Number.isInteger(settings.data.undoHistoryLimit) || settings.data.undoHistoryLimit<10 || settings.data.undoHistoryLimit>1000) throw Error('Invalid setting: data.undoHistoryLimit');
       if (previous) storage.setItem('localpostman-preferences-backup', previous);
       storage.setItem('localpostman-preferences', JSON.stringify(settings)); return settings;
     }
