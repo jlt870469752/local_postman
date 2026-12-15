@@ -22,9 +22,9 @@
 :root[data-theme=dark] .variable-input input.has-variables{color:transparent;caret-color:#ddd}
 :root[data-theme=dark] .variable-input:has(.has-variables) .input-highlight{color:#ddd}
 :root[data-theme=dark] .json-key{color:#e89a9a}:root[data-theme=dark] .json-string{color:#8eb9ee}:root[data-theme=dark] .json-number{color:#a2d2ae}:root[data-theme=dark] .json-literal{color:#baa5ed}
-:root[data-theme=dark] :is(.env-modal,.save-modal,.entity-modal,.unsaved-modal,.import-modal,.workspace-switcher,.git-review,.layout-menu,.tree-context-menu,.code-snippet-panel,.mock-routes-page,.deploy-page,.service-page){background:#292929;color:#ddd;border-color:#484848}
+:root[data-theme=dark] :is(.environment-page,.save-modal,.entity-modal,.unsaved-modal,.import-modal,.workspace-switcher,.git-review,.layout-menu,.tree-context-menu,.code-snippet-panel,.mock-routes-page,.deploy-page,.service-page){background:#292929;color:#ddd;border-color:#484848}
 :root[data-theme=dark] :is(.env-list,.snippet-source,.mock-route-list,.mock-route-empty,.workspace-empty){background:#242424;color:#aaa}
-:root[data-theme=dark] :is(.env-modal input,.env-modal textarea,.env-modal button,.save-modal input,.save-modal button,.mock-routes-page input,.mock-routes-page textarea,.mock-routes-page select,.git-configured input,.git-review pre,.workspace-switcher input,.workspace-dialog input){background:#303030;color:#ddd;border-color:#555}
+:root[data-theme=dark] :is(.environment-page input,.environment-page textarea,.environment-page button,.save-modal input,.save-modal button,.mock-routes-page input,.mock-routes-page textarea,.mock-routes-page select,.git-configured input,.git-review pre,.workspace-switcher input,.workspace-dialog input){background:#303030;color:#ddd;border-color:#555}
 .builder-tabs button.active{border-bottom-color:var(--settings-accent,#ff6c37)}
 :root[data-theme=dark] .tabs-scroll .request-tab{background:transparent;color:#aaa}
 :root[data-theme=dark] .tabs-scroll .request-tab:hover{background:#353535;color:#eee}

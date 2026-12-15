@@ -65,7 +65,7 @@ test('Saving environments repairs legacy null request auth while retaining draft
     h.fill(`[data-env-value="${index}"]`, 'http://127.0.0.1:8000');
     h.fill(`[data-env-current="${index}"]`, 'http://127.0.0.1:8000');
     h.click('#saveEnv'); await settle();
-    assert.equal(h.$('.env-modal'), null);
+    assert.equal(h.$('.environment-page'), null);
     assert.equal(h.environment('local').currentValues.localketang, 'http://127.0.0.1:8000');
     const saved = h.writes.at(-1);
     assert.deepEqual(saved.collections[0].items.map(item => item.auth), [{ type: 'No Auth' }]);
@@ -91,7 +91,7 @@ test('An imported collection with unset inherited auth does not block the next e
     assert.equal(h.$('.import-modal'), null);
     assert.deepEqual(h.writes.at(-1).collections[1].items[0].auth, { type: 'No Auth' });
     h.click('#envButton'); h.fill('#envName', 'Local after import'); h.click('#saveEnv'); await settle();
-    assert.equal(h.$('.env-modal'), null);
+    assert.equal(h.$('.environment-page'), null);
     assert.equal(h.environment('local').name, 'Local after import');
   } finally { await h.close(); }
 });
@@ -104,7 +104,7 @@ test('Sidebar New environment creates a separate empty draft without overwriting
     assert.equal(h.all('[data-env-key]').filter(input => input.value).length, 0);
     h.fill('#envName', 'Staging'); h.fill('[data-env-key="0"]', 'host'); h.fill('[data-env-value="0"]', 'https://staging.test');
     h.click('#saveEnv'); await settle();
-    assert.equal(h.$('.env-modal'), null);
+    assert.equal(h.$('.environment-page'), null);
     assert.equal(h.environment('local').name, 'Local');
     assert.equal(h.environment('local').currentValues.token, 'current');
     const created = h.writes.at(-1).environments.find(item => item.name === 'Staging');
@@ -178,7 +178,29 @@ test('Unsaved new environments remain selectable during the edit session and Can
     h.click('#envButton'); assert.equal(h.$('#envName').value, 'Local');
     assert.equal(h.all('[data-pick-env]').length, 2);
     h.fill('#envName', 'Escape draft'); h.w.document.dispatchEvent(new h.w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    assert.equal(h.$('.env-modal'), null); h.click('#envButton'); assert.equal(h.$('#envName').value, 'Local');
+    assert.equal(h.$('.environment-page'), null); h.click('#envButton'); assert.equal(h.$('#envName').value, 'Local');
+  } finally { await h.close(); }
+});
+
+test('Environment editor shares the workspace tab strip and retains drafts across tab switches', async () => {
+  const h = await harness();
+  try {
+    h.click('#envButton');
+    const requestTab = '[data-select-tab="request"]';
+    const environmentTab = '#requestTabStrip [data-select-tab]:not([data-select-tab="request"])';
+    assert.ok(h.$('#requestCanvas > .environment-page[role="tabpanel"]'));
+    assert.equal(h.$(environmentTab).getAttribute('aria-selected'), 'true');
+    h.fill('#envName', 'Unpublished environment');
+    h.click(requestTab);
+    assert.equal(h.$('.environment-page'), null);
+    assert.ok(h.$('#url'));
+    h.click('#envButton');
+    assert.equal(h.all(environmentTab).length, 1);
+    assert.equal(h.$('#envName').value, 'Unpublished environment');
+    h.click(environmentTab + ' [data-close-tab]');
+    assert.equal(h.$(environmentTab), null);
+    assert.equal(h.$(requestTab).getAttribute('aria-selected'), 'true');
+    assert.equal(h.environment('local').name, 'Local');
   } finally { await h.close(); }
 });
 
@@ -187,11 +209,11 @@ test('Saving failures retain all drafts for retry and leave stored environments 
   try {
     h.click('#envButton'); h.fill('#envName', 'Local retry'); h.click('[data-pick-env="qa"]'); h.fill('#envName', 'QA retry');
     h.failSave(true); h.click('#saveEnv'); await settle();
-    assert.ok(h.$('.env-modal')); assert.match(h.w.document.body.textContent, /disk full/); assert.equal(h.$('#envName').value, 'QA retry');
+    assert.ok(h.$('.environment-page')); assert.match(h.w.document.body.textContent, /disk full/); assert.equal(h.$('#envName').value, 'QA retry');
     assert.equal(h.environment('local').name, 'Local'); assert.equal(h.environment('qa').name, 'QA');
     h.click('[data-pick-env="local"]'); assert.equal(h.$('#envName').value, 'Local retry');
     h.failSave(false); h.click('#saveEnv'); await settle();
-    assert.equal(h.$('.env-modal'), null); assert.equal(h.environment('local').name, 'Local retry'); assert.equal(h.environment('qa').name, 'QA retry');
+    assert.equal(h.$('.environment-page'), null); assert.equal(h.environment('local').name, 'Local retry'); assert.equal(h.environment('qa').name, 'QA retry');
   } finally { await h.close(); }
 });
 
@@ -199,10 +221,10 @@ test('Empty names and duplicate variable names are rejected without losing edito
   const h = await harness();
   try {
     h.click('#envButton'); h.fill('#envName', '   '); let before = h.writes.length;
-    h.click('#saveEnv'); await settle(); assert.ok(h.$('.env-modal')); assert.equal(h.writes.length, before); assert.match(h.w.document.body.textContent, /name|名称/i);
+    h.click('#saveEnv'); await settle(); assert.ok(h.$('.environment-page')); assert.equal(h.writes.length, before); assert.match(h.w.document.body.textContent, /name|名称/i);
     h.fill('#envName', 'Local'); h.fill('[data-env-key="0"]', 'duplicate'); h.fill('[data-env-key="1"]', 'duplicate');
     before = h.writes.length; h.click('#saveEnv'); await settle();
-    assert.ok(h.$('.env-modal')); assert.equal(h.writes.length, before); assert.match(h.w.document.body.textContent, /duplicate|unique|重复/i);
+    assert.ok(h.$('.environment-page')); assert.equal(h.writes.length, before); assert.match(h.w.document.body.textContent, /duplicate|unique|重复/i);
     assert.equal(h.$('[data-env-key="0"]').value, 'duplicate'); assert.equal(h.$('[data-env-key="1"]').value, 'duplicate');
   } finally { await h.close(); }
 });
